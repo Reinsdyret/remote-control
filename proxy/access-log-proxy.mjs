@@ -301,8 +301,66 @@ const server = http.createServer((req, res) => {
     req.pipe(upstream);
 });
 
+// ---- iOS control ----
+// WS /ios/control?udid= -> iOS-broen 127.0.0.1:IOS_PORT/control?udid= (tastatur, berøring, knapper).
+// Krever innlogging FØR oppgraderingen. Logges som Android-strømmene: ws-start / ws-slutt.
+const IOS_CONTROL_PORT = Number(process.env.IOS_PORT || 8010);
+async function handleIosControlUpgrade(req, socket, head) {
+    const udid = new URL(req.url || '/', 'http://x').searchParams.get('udid') || '';
+    const tag = { ws: true, action: 'control', platform: 'ios' };
+    socket.on('error', () => {}); // klienten kan forsvinne mens vi sjekker innlogging
+    if (!UDID_OK.test(udid)) {
+        log(base(req, { ...tag, status: 400 }));
+        socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        return;
+    }
+    if (!(await isSignedIn(req))) {
+        log(base(req, { ...tag, status: 401 }));
+        socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        return;
+    }
+    if (socket.destroyed) return;
+    const started = Date.now();
+    const entry = base(req, { ...tag, udid, event: 'ws-start' });
+    let connected = false;
+    let ended = false;
+    const up = net.connect(IOS_CONTROL_PORT, HOST, () => {
+        connected = true;
+        log(entry);
+        // Bare det WebSocket trenger; cookies o.l. sendes ikke videre til broen.
+        const keep = /^(upgrade|connection|sec-websocket-(key|version|extensions|protocol))$/i;
+        let raw = `GET /control?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: ${HOST}:${IOS_CONTROL_PORT}\r\n`;
+        for (let i = 0; i < req.rawHeaders.length; i += 2) if (keep.test(req.rawHeaders[i])) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+        up.write(`${raw}\r\n`);
+        if (head && head.length) up.write(head);
+        socket.pipe(up).pipe(socket);
+    });
+    up.setNoDelay(true);
+    socket.setNoDelay(true);
+    const end = (why) => {
+        if (ended) return;
+        ended = true;
+        if (connected) {
+            accessLog.write(
+                `${JSON.stringify({ ...entry, time: new Date().toISOString(), event: 'ws-slutt', seconds: Math.round((Date.now() - started) / 1000), why })}\n`,
+            );
+            socket.destroy();
+        } else {
+            log(base(req, { ...tag, status: 502, error: why }));
+            socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+        }
+        up.destroy();
+    };
+    up.on('error', (e) => end(e.code || 'upstream-error'));
+    socket.on('error', (e) => end(e.code || 'client-error'));
+    up.on('close', () => end('lukket'));
+    socket.on('close', () => end('lukket'));
+}
+// ---- /iOS control ----
+
 // WebSocket (skjermbilde og styring går her)
 server.on('upgrade', (req, socket, head) => {
+    if ((req.url || '').split('?')[0] === '/ios/control') return void handleIosControlUpgrade(req, socket, head);
     if (blocked(req)) {
         log(base(req, { ws: true, status: 403, blocked: true }));
         socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');

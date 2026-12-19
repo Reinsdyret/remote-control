@@ -7,13 +7,18 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
 - **The bridge:** `ios/bridge.py`, one process for all iPhones, run with `ios/.venv/bin/python`.
   - It listens on **127.0.0.1:$IOS_PORT** (default 8010) only.
   - `start.sh` starts it, `stop.sh` stops it, and `status.sh` shows it.
-  - `--mock` runs it with no hardware: two fake iPhones, looped fixture video, and control actions logged to stdout.
+  - `--mock` runs it with no hardware: two fake iPhones (one ready, one "locked"; see `ios/mock.py`), looped fixture video, and control actions logged to stdout.
 - **The capture helper:** `ios/bin/ioscap`, compiled by `setup.sh` from `ios/capture/*.swift` with CLT `swiftc`. The video
   module starts one per iPhone, only while someone is watching it.
   - It turns on screen-capture devices for its own process, captures the iPhone (AVFoundation, muxed device) and encodes H.264
     with VideoToolbox.
   - It writes framed Annex-B to stdout (the framing is defined by `ios/video.py`). It never opens a socket.
-- **No other listeners.** The pymobiledevice3 userspace tunnel runs in the bridge's own process and opens no ports.
+- **The HID worker:** `ios/hidworker.py`, one child process of the bridge per iPhone. pymobiledevice3 allows only one userspace
+  tunnel per process, so each iPhone's tunnel, HID and pasteboard sessions live in their own worker.
+  - It talks to the bridge over stdin/stdout pipes only (JSON lines) and opens no ports.
+  - It exits when the tunnel dies, on stdin EOF (the bridge is gone) and on SIGTERM. `stop.sh` also kills anything matching `$DIR/ios/`.
+- **No other listeners.** The pymobiledevice3 userspace tunnels run in the bridge's per-device child processes (pipes only) and
+  open no ports.
 
 ## Bridge HTTP API (127.0.0.1 only, reached only through the proxy)
 
@@ -63,9 +68,22 @@ Replies (text): `{"t":"status","state":"ready"|"reconnecting"|"error","message":
 
 - `bridge.py` (ios-bridge): discovery, the `Device` objects, the userspace tunnel and HID session per device with automatic
   reconnect, the DDI auto-mount, the FastAPI app, `/devices`, `--mock` and lifecycle.
-  - `device.hid()` is an awaitable that returns a connected `IndigoHIDService` (or a `MockHid` in mock mode), reconnecting as
-    needed.
+  - `device.hid()` is an awaitable that returns a connected HID proxy (a `MockHid` in mock mode), reconnecting as needed.
   - `device.pasteboard()` works the same way for the pasteboard service.
+  - **The forwarded methods**, all awaitable, with the same signatures as pymobiledevice3's classes. Arguments are plain numbers,
+    strings and tuples. The list is generated from the pinned version (`session.METHODS`):
+    - `hid` (`IndigoHIDService`): `send_button(usage_page, usage_code, state)`,
+      `send_digitizer(x, y, event_type, *, second=None, edge=…, target=…)`, `tap(x, y, hold=0.05)`,
+      `drag(x1, y1, x2, y2, steps=20, duration=0.3, edge=…)`.
+    - `pasteboard` (`PasteboardService`): `set_text(text)`, `get_text()`, `set(...)`, `get(...)`.
+    - Import the constants (`DIGITIZER_EVENT_*`, `HID_BUTTON_STATE_*`, `KEY_*`, …) from
+      `pymobiledevice3.remote.core_device.hid_service`.
+  - **Calls are pipelined.** Calls on one service run on the phone in the order they were made, and the pipe round trip is
+    sub-millisecond.
+  - **Errors:**
+    - `session.SessionUnavailable` (a `ConnectionError` with a Norwegian `.message`): not ready, reconnecting or lost. The next
+      `hid()` reconnects with backoff. It answers at once while backing off, so it never blocks for long.
+    - `session.RemoteCallError`: the call itself failed (bad arguments, for example); the session is fine.
   - `device.notify_usb_reset()` tells the bridge to drop and re-open its sessions.
 - `video.py` (ios-stream): `async def video_ws(ws, device, mock: bool)`. It runs one capture helper per device, fans frames out
   to every subscriber, and stops the helper about 30 s after the last subscriber leaves. In mock mode it loops

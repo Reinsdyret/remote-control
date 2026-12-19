@@ -1,16 +1,16 @@
 #!/bin/bash
-# Viser hva som kjører, hva som lytter, tilkoblede mobiler og siste tilganger.
+# Viser hva som kjører, hva som lytter, tilkoblede mobiler (Android og iPhone) og siste tilganger.
 set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/common.sh"
 
 echo "== Prosesser =="
-for p in tailscaled app proxy caffeinate; do
+for p in tailscaled app ios-bridge proxy caffeinate; do
   if is_running "$p"; then echo "  $p: kjører (pid $(pid_of "$p"))"; else echo "  $p: av"; fi
 done
 
 echo "== Lyttende porter (skal KUN være 127.0.0.1) =="
-lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk -v a=":$APP_PORT\$" -v b=":$LOG_PORT\$" '$9 ~ a || $9 ~ b {print "  "$1" "$9}'
+lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk -v a=":$APP_PORT\$" -v b=":$LOG_PORT\$" -v c=":$IOS_PORT\$" '$9 ~ a || $9 ~ b || $9 ~ c {print "  "$1" "$9}'
 EXPOSED="$(exposed_ports)"; [ -n "$EXPOSED" ] && echo "  !!! ÅPEN MOT NETTVERK: $EXPOSED"
 
 if is_running tailscaled; then
@@ -22,6 +22,30 @@ fi
 
 echo "== Android-mobiler (adb) =="
 "$BREW_PREFIX/bin/adb" devices -l 2>/dev/null | tail -n +2 | sed '/^$/d; s/^/  /'
+
+echo "== iPhoner (iOS-broen) =="
+if ! ios_enabled; then
+  echo "  av (IOS_ENABLED=$IOS_ENABLED i config.env)"
+elif ! is_running ios-bridge; then
+  echo "  iOS-broen kjører ikke"
+else
+  IOS_JSON="$(curl -s --max-time 3 "http://127.0.0.1:$IOS_PORT/devices" || true)"
+  if [ -z "$IOS_JSON" ]; then
+    echo "  iOS-broen svarer ikke (se logs/ios-bridge.log)"
+  else
+    printf '%s' "$IOS_JSON" | "$(node_bin)" -e '
+      let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        let l=[]; try { l=JSON.parse(s).list||[] } catch { console.log("  ugyldig svar fra broen"); return; }
+        if (!l.length) console.log("  ingen tilkoblet");
+        for (const d of l) {
+          const st = d.state==="device" ? "klar" : d.state;
+          console.log(`  ${d.udid}  ${d.model} «${d.name}» iOS ${d.iosVersion||"?"}: ${st}${d.message?" – "+d.message:""}`);
+        }
+      })'
+  fi
+  N="$(ios_procs | grep -c -v "bridge.py" || true)"
+  echo "  hjelpeprosesser (HID/opptak): $N"
+fi
 
 echo "== Tilganger utenfra siste 24 t (fra logs/access.log) =="
 if [ -f "$LOGS/access.log" ]; then

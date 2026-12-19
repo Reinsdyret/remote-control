@@ -196,6 +196,7 @@ final class Encoder {
     // stats
     var framesIn = 0, framesOut = 0, bytesOut = 0, dropped = 0, keyframes = 0
     var encodeMicros = 0.0
+    var ageIn = 0.0, ageOut = 0.0   // sum of (host clock - pts) µs when a frame reaches encode() / leaves the encoder
 
     init(fps: Int, bitrate: Int, keyint: Double, maxSize: Int) {
         self.fps = fps; self.bitrate = bitrate; self.keyint = keyint; self.maxSize = maxSize
@@ -263,6 +264,7 @@ final class Encoder {
     /// Scale (if needed) and encode one captured frame.
     func encode(_ src: CVPixelBuffer, ptsUs: UInt64) {
         framesIn += 1
+        ageIn += Double(hostMicros()) - Double(ptsUs)
         let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
         if w != srcW || h != srcH || session == nil {
             srcW = w; srcH = h
@@ -364,6 +366,7 @@ final class Encoder {
             }
         }
         framesOut += 1; bytesOut += au.count; encodeMicros += encodeUs
+        ageOut += Double(hostMicros()) - Double(ptsUs)
         if key { keyframes += 1 }
         emit(key ? 1 : 0, ptsUs, au)
     }
@@ -559,11 +562,14 @@ if opts.stats > 0 {
             let cpu = (secs(ru.ru_utime) + secs(ru.ru_stime)) - (secs(ru0.ru_utime) + secs(ru0.ru_stime))
             ru0 = ru
             let e = encoder
-            let fo = e.framesOut - last.2
-            log(String(format: "stats in=%.1f fps out=%.1f fps %.0f kb/s key=%d dropped=%d enc=%.1f ms cpu=%.1f%% %dx%d",
-                       Double(e.framesIn - last.1) / dt, Double(fo) / dt, Double(e.bytesOut - last.3) * 8 / dt / 1000,
+            let fo = e.framesOut - last.2, fi = e.framesIn - last.1
+            // age = host clock - frame pts (CMClock host time): how old a frame is on arrival / after encoding.
+            log(String(format: "stats in=%.1f fps out=%.1f fps %.0f kb/s key=%d dropped=%d enc=%.1f ms age in=%.1f out=%.1f ms cpu=%.1f%% %dx%d",
+                       Double(fi) / dt, Double(fo) / dt, Double(e.bytesOut - last.3) * 8 / dt / 1000,
                        e.keyframes - last.4, e.dropped, fo > 0 ? (e.encodeMicros - last.5) / Double(fo) / 1000 : 0,
+                       fi > 0 ? e.ageIn / Double(fi) / 1000 : 0, fo > 0 ? e.ageOut / Double(fo) / 1000 : 0,
                        cpu / dt * 100, e.width, e.height))
+            e.ageIn = 0; e.ageOut = 0
             last = (now, e.framesIn, e.framesOut, e.bytesOut, e.keyframes, e.encodeMicros)
         }
     }

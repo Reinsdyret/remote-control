@@ -169,6 +169,44 @@ async function listDevices() {
     return devCache.pending;
 }
 
+// ---- iPhones: enhetsliste fra iOS-broen (ios/bridge.py på 127.0.0.1:IOS_PORT) ----
+// Broen nede = ingen iPhoner i lista; Android virker som før.
+const IOS_PORT = Number(process.env.IOS_PORT || 8010);
+const IOS_STATES = new Set(['device', 'unpaired', 'locked', 'no-devmode', 'no-ddi', 'starting', 'error']);
+
+function listIosDevices() {
+    return new Promise((resolve) => {
+        const r = http.get({ host: HOST, port: IOS_PORT, path: '/devices', timeout: 1500 }, (up) => {
+            let s = '';
+            up.on('data', (c) => { s += c; });
+            up.on('end', () => {
+                try {
+                    const list = (JSON.parse(s).list || []).filter((d) => d && UDID_OK.test(d.udid || ''));
+                    resolve(list.map((d) => ({
+                        udid: d.udid,
+                        platform: 'ios',
+                        state: IOS_STATES.has(d.state) ? d.state : 'error',
+                        'ro.product.manufacturer': 'Apple',
+                        'ro.product.model': String(d.model || d.productType || 'iPhone').slice(0, 64),
+                        'ro.serialno': d.udid,
+                        ios: {
+                            iosVersion: d.iosVersion ? String(d.iosVersion).slice(0, 16) : null,
+                            name: d.name ? String(d.name).slice(0, 64) : null,
+                            screen: d.screen && Number(d.screen.width) && Number(d.screen.height)
+                                ? { width: Number(d.screen.width), height: Number(d.screen.height) } : null,
+                            message: d.message ? String(d.message).slice(0, 200) : null,
+                        },
+                    })));
+                } catch {
+                    resolve([]);
+                }
+            });
+        });
+        r.on('timeout', () => r.destroy());
+        r.on('error', () => resolve([]));
+    });
+}
+
 // Er nettleseren logget inn i appen? Spør appen med de samme cookiene.
 function isSignedIn(req) {
     return new Promise((resolve) => {
@@ -239,7 +277,8 @@ async function serveDeviceList(req, res) {
         res.end(JSON.stringify(body));
     };
     if (!(await isSignedIn(req))) return json(401, { error: 'unauthorized' });
-    json(200, { list: await listDevices() });
+    const [android, ios] = await Promise.all([listDevices(), listIosDevices()]);
+    json(200, { list: [...android.map((d) => ({ platform: 'android', ...d })), ...ios] });
 }
 
 const server = http.createServer((req, res) => {

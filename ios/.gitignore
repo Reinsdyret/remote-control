@@ -1,0 +1,4 @@
+# Built by ./setup.sh / created at runtime
+.venv/
+bin/
+__pycache__/

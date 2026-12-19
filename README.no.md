@@ -38,6 +38,9 @@ Ingen autostart, ingen åpne porter, ingen Funnel. Alt ligger i denne mappen.
   S/M/L øverst endrer størrelsen. Tastaturet ditt går bare til den aktive flisen, den med blå ramme
   og merket «tastatur». Klikk på en flis for å gjøre den aktiv.
 - **Mobil:** listen, og én enhet om gangen i fullskjerm med Tilbake/Hjem/Apper nederst.
+  Tastaturknappen øverst åpner skjermtastaturet og skriver på enheten (også på fliser på berøringsskjerm).
+  På Android sendes bokstaver, tall og vanlige tegn som taster. Andre tegn (æøå, emoji) går via
+  utklippstavlen, og nettleseren kan spørre om tilgang første gang. Tastaturer med forslag sender ett ord om gangen.
 - Under **⋯** på hver enhet: volum, av/på, skjerm av/på, skjermbilde, koble til på nytt,
   «Vis alle kontroller» (appens egen verktøylinje) og «Gi nytt navn».
 - Tannhjulet åpner innstillingene. Den gamle siden ligger under System → Avansert (`/?classic=1`).

@@ -375,3 +375,29 @@ input.switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .addr-row .btn { flex: none; }
 .addr-row .btn .ico { width: 14px; height: 14px; }
 .dialog.donate .warn { margin: 0; font-size: 12px; color: var(--warn); }
+
+/* ---------- iPhone ---------- */
+/* Samme flis og visning som Android; bare formatet (1170x2532) og de runde skjermhjørnene er iPhonens egne. */
+.tile.ios { --tile-ratio: 0.4621; }
+.ios .stage .video-layer { border-radius: 12% / 5.6%; } /* ca. 47 pt hjørner på en 390x844 pt skjerm */
+.tile-head .dot.pending { background: var(--warn); }
+.overlay .msg.note { color: var(--warn); }
+.menu button.disabled { opacity: .45; cursor: default; }
+.menu button.disabled:hover { background: transparent; }
+
+.demo-screen.ios {
+    position: relative;
+    width: min(var(--sw, 100%), calc(var(--sh, 100%) * 0.4621)); height: auto; aspect-ratio: 1170 / 2532;
+    border-radius: 12% / 5.6%;
+    padding: 3.5% 7% 2.5%; gap: 3%;
+}
+.demo-screen.ios .demo-status { align-items: center; font-weight: 600; font-size: 11px; opacity: .95; padding: 0 3%; }
+.demo-island { width: 32%; height: max(14px, 9cqw); border-radius: 999px; background: #000; }
+.demo-screen.ios .demo-clock { margin-top: 6%; font-weight: 500; }
+.demo-screen.ios .demo-apps { gap: 6cqw; }
+.demo-screen.ios .demo-app { border-radius: 23%; }
+.demo-dock {
+    width: 104%; flex: none; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6cqw;
+    padding: 4cqw; border-radius: 9cqw; background: rgba(255, 255, 255, .18); backdrop-filter: blur(8px);
+}
+.demo-homebar { width: 36%; height: 5px; border-radius: 999px; background: rgba(255, 255, 255, .85); flex: none; }

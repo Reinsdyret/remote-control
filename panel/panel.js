@@ -355,7 +355,10 @@
                 },
                 onStatus: (s) => {
                     const msg = typeof s === 'string' ? s : s && s.message;
-                    if (!msg || !state.open.has(udid)) return;
+                    if (!state.open.has(udid)) return;
+                    // 'ok' = et tidligere problem (f.eks. no-frames) er borte: ikke vis som feil
+                    if (s && s.state === 'ok') { if (lastNote && e.status === 'live') toast(`${nameOf(udid)}: bildet er tilbake`); lastNote = null; return; }
+                    if (!msg) return;
                     if (e.status === 'connecting' || e.status === 'waiting') setStatus(e, e.status, msg);
                     else if (msg !== lastNote) toast(`${nameOf(udid)}: ${msg}`, true);
                     lastNote = msg;

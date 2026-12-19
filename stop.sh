@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stopper alt: tailscale serve, logg-proxy, app, adb-server, tailscaled.
+# Stopper alt: tailscale serve, logg-proxy, iOS-bro, app, adb-server, tailscaled.
 set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/common.sh"
@@ -9,6 +9,14 @@ if is_running tailscaled; then
 fi
 
 stop_pid proxy
+stop_pid ios-bridge
+# Rester fra ios/ (HID-hjelpere, opptakshjelperen ioscap) – avslutter seg selv når broen er borte, men sjekk likevel
+if [ -n "$(ios_procs)" ]; then
+  pkill -f "$IOS_DIR/" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do [ -z "$(ios_procs)" ] && break; sleep 0.5; done
+  pkill -9 -f "$IOS_DIR/" 2>/dev/null || true
+  echo "stoppet iOS-hjelpeprosesser"
+fi
 stop_pid caffeinate
 stop_pid app
 
@@ -21,8 +29,8 @@ fi
 stop_pid tailscaled
 
 # Kontroll
-LEFT="$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk -v a=":$APP_PORT\$" -v b=":$LOG_PORT\$" '$9 ~ a || $9 ~ b')"
-PROCS="$(pgrep -fl "$DIR/(app|proxy)|$TS_SOCK" || true)"
+LEFT="$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk -v a=":$APP_PORT\$" -v b=":$LOG_PORT\$" -v c=":$IOS_PORT\$" '$9 ~ a || $9 ~ b || $9 ~ c')"
+PROCS="$(pgrep -fl "$DIR/(app|proxy|ios)/|$TS_SOCK" || true)"
 if [ -z "$LEFT" ] && [ -z "$PROCS" ]; then
   echo "Alt stoppet."
 else

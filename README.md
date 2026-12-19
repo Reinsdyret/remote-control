@@ -130,7 +130,7 @@ Troubleshooting:
 
 - **Desktop:** click a phone in the list to open it as a tile. You can open several side by side, and S/M/L changes the size. Your keyboard goes to the active tile only: the one with the blue border and the "tastatur" badge.
 - **Mouse:** click to tap, drag to swipe. The scroll wheel or trackpad scrolls, at a speed that follows yours. Right-click is Back and middle-click is Home.
-- **Mobile:** pick a phone and it opens full screen, with Back/Home/Recents at the bottom.
+- **Mobile:** pick a phone and it opens full screen, with Back/Home/Recents at the bottom. The keyboard button in the top bar opens your phone's on-screen keyboard and types into the controlled phone (also on touch-screen tiles). On Android, letters, digits and US punctuation are sent as keys. Other characters (æøå, emoji) go through the clipboard, and the browser may ask for clipboard access the first time. Text from swipe or predictive keyboards arrives a word at a time.
 - **⋯ on a phone:** volume, power, screen off/on, screenshot, reconnect, all controls, rename.
 - **Settings (gear):** image quality presets (data saver up to the phone's native resolution), scroll speed, device names, password change, access log, and the original ws-scrcpy-web page.
 - **Recording a demo?** Settings → "Skjul sensitiv info" hides serial numbers, your username, IP addresses and Tailscale logins in the panel. The phone screens themselves are shown as they are, and the classic page is not covered. Record from http://127.0.0.1:8080 so your tailnet name isn't visible in the address bar.

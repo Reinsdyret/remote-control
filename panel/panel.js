@@ -554,6 +554,103 @@
         ];
     }
 
+    // ---------- skjermtastatur (mobil og berøringsskjerm) ----------
+    // iPhone: ios-input.js har sitt eget skjulte felt (showKeyboard). Android: et skjult felt her. Skjermtastaturer sender
+    // sjelden brukbare keydown (keyCode 229, code ''), så vi leser hva som havner i feltet og sender det som taster
+    // til appens tastaturfangst (den lytter på document.body og bruker event.code). Tegn som ikke finnes på et
+    // amerikansk tastatur (æøå, emoji) går via utklippstavlen: appens «push host clipboard»-knapp, så Ctrl+V.
+    const touchDevice = () => matchMedia('(hover: none), (pointer: coarse)').matches;
+    const KB_SENTINEL = '​'.repeat(8); // lar Backspace i et «tomt» felt gi en hendelse
+    const US_SHIFT = { '~': '`', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/' };
+    const US_CODE = { '`': 'Backquote', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', ' ': 'Space', '\n': 'Enter' };
+    function charKey(ch) {
+        if (/^[a-z]$/.test(ch)) return { code: `Key${ch.toUpperCase()}`, shift: false };
+        if (/^[A-Z]$/.test(ch)) return { code: `Key${ch}`, shift: true };
+        if (/^[0-9]$/.test(ch)) return { code: `Digit${ch}`, shift: false };
+        if (US_CODE[ch]) return { code: US_CODE[ch], shift: false };
+        if (US_SHIFT[ch]) return { code: charKey(US_SHIFT[ch]).code, shift: true };
+        return null;
+    }
+    function androidTap(code, { shift = false, ctrl = false } = {}) {
+        for (const type of ['keydown', 'keyup']) {
+            document.body.dispatchEvent(new KeyboardEvent(type, { code, shiftKey: shift, ctrlKey: ctrl, bubbles: true, cancelable: true }));
+        }
+    }
+    // Alt sendes i rekkefølge, også rundt utklippstavle-veien som er asynkron
+    function androidQueue(e, fn) { e.kbq = (e.kbq || Promise.resolve()).then(fn).catch(() => { /* neste kan likevel gå */ }); }
+    function androidType(e, text) {
+        let rest = '';
+        const flushRest = () => {
+            if (!rest) return;
+            const t = rest;
+            rest = '';
+            androidQueue(e, () => androidPaste(e, t));
+        };
+        for (const ch of text) {
+            const k = charKey(ch);
+            if (!k) { rest += ch; continue; }
+            flushRest();
+            androidQueue(e, () => androidTap(k.code, { shift: k.shift }));
+        }
+        flushRest();
+    }
+    async function androidPaste(e, text) {
+        const b = toolbarButton(e, 'push host clipboard to device');
+        if (!b || !navigator.clipboard || !navigator.clipboard.writeText) return toast(`Klarte ikke å sende «${text}»`, true);
+        try { await navigator.clipboard.writeText(text); } catch { return toast(`Klarte ikke å sende «${text}» (utklippstavlen er sperret)`, true); }
+        b.click();
+        await new Promise((r) => setTimeout(r, 400)); // appen leser utklippstavlen og sender den før vi limer inn
+        androidTap('KeyV', { ctrl: true });
+    }
+    function androidKeyboard(e) {
+        const kb = keepKeys(h('input', {
+            class: 'soft-kb', type: 'text', autocomplete: 'off', autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false',
+            enterkeyhint: 'enter', 'aria-label': 'Skjermtastatur', tabindex: '-1',
+        }));
+        let composing = false;
+        const reset = () => { kb.value = KB_SENTINEL; try { kb.setSelectionRange(KB_SENTINEL.length, KB_SENTINEL.length); } catch { /* */ } };
+        const flush = () => {
+            const v = kb.value;
+            if (v === KB_SENTINEL) return;
+            let p = 0;
+            while (p < KB_SENTINEL.length && p < v.length && v[p] === KB_SENTINEL[p]) p++;
+            const del = KB_SENTINEL.length - p;
+            const ins = v.slice(p).replace(/​/g, '');
+            for (let i = 0; i < del; i++) androidQueue(e, () => androidTap('Backspace'));
+            if (ins) androidType(e, ins);
+            reset();
+        };
+        kb.addEventListener('compositionstart', () => { composing = true; });
+        kb.addEventListener('compositionend', () => { composing = false; setTimeout(flush, 0); });
+        kb.addEventListener('input', (ev) => { if (!composing && !ev.isComposing) flush(); });
+        kb.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); flush(); androidQueue(e, () => androidTap('Enter')); }
+        });
+        kb.addEventListener('blur', () => { composing = false; flush(); });
+        kb.addEventListener('focus', reset);
+        reset();
+        e.el.append(kb);
+        return kb;
+    }
+    function toggleSoftKeyboard(e) {
+        if (DEMO) return toast(`Skjermtastatur → ${nameOf(e.udid)}`);
+        if (isIos(e.udid)) {
+            const input = e.handle && e.handle.input;
+            if (!input || !input.showKeyboard) return toast('Ikke tilkoblet ennå', true);
+            const own = [...document.querySelectorAll('input[data-ios-keyboard]')].find((i) => i.dataset.iosKeyboard === e.udid);
+            if (own && document.activeElement === own) return own.blur();
+            return input.showKeyboard();
+        }
+        if (e.status !== 'live' || !toolbarButton(e, 'Back')) return toast('Ikke tilkoblet ennå', true);
+        const kb = e.kb || (e.kb = androidKeyboard(e));
+        if (document.activeElement === kb) kb.blur(); else kb.focus();
+    }
+    // pointerdown hindres så feltet ikke mister fokus før klikket (da ville knappen bare åpnet tastaturet igjen)
+    const softKbBtn = (e) => h('button', {
+        class: 'icon-btn', type: 'button', title: 'Skjermtastatur', 'aria-label': 'Skjermtastatur',
+        onpointerdown: (ev) => ev.preventDefault(), onclick: () => toggleSoftKeyboard(e),
+    }, icon('keyboard'));
+
     function renderTileHead(e) {
         if (!e.head) return renderViewerBar();
         const multi = state.open.size > 1;
@@ -567,6 +664,7 @@
                 e.el.classList.toggle('zoom');
                 renderTileHead(e);
             }),
+            touchDevice() ? softKbBtn(e) : null,
             iconBtn('more', 'Mer', (ev) => openMenu(ev.currentTarget, deviceMenu(e))),
             iconBtn('close', 'Lukk', () => closeDevice(e.udid)),
         ].filter(Boolean));
@@ -703,6 +801,7 @@
         e.bar.replaceChildren(
             iconBtn('back', 'Tilbake til listen', () => history.back()),
             h('div', { class: 'title' }, h('div', { class: 'name', text: nameOf(e.udid) }), h('div', { class: 'sub', text: statusText(e) })),
+            softKbBtn(e),
             iconBtn('more', 'Mer', (ev) => openMenu(ev.currentTarget, deviceMenu(e))),
         );
     }

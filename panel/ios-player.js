@@ -49,8 +49,12 @@
             return { canvas, stop() { stopped = true; canvas.remove(); }, getVideoSize: () => ({ width: 0, height: 0 }) };
         }
 
+        let drawTimer = 0;
         function draw() {
+            if (raf) cancelAnimationFrame(raf);
+            if (drawTimer) clearTimeout(drawTimer);
             raf = 0;
+            drawTimer = 0;
             const f = pending;
             pending = null;
             if (!f || stopped) { if (f) f.close(); return; }
@@ -66,9 +70,11 @@
             // Latest wins: a frame that hasn't been drawn by the next one is dropped.
             if (pending) pending.close();
             pending = frame;
+            // Hidden tabs get no animation frames: draw directly so the canvas is current on return.
+            if (document.hidden) { draw(); return; }
             if (!raf) raf = requestAnimationFrame(draw);
-            // Hidden tabs get no animation frames: draw directly so frames don't pile up and the canvas is current on return.
-            if (document.hidden) { cancelAnimationFrame(raf); raf = 0; draw(); }
+            // Occluded/background windows get throttled animation frames (Safari: seconds) while not "hidden".
+            if (!drawTimer) drawTimer = setTimeout(draw, 100);
         }
 
         function newDecoder() {
@@ -202,7 +208,9 @@
 
         function cleanup() {
             if (raf) cancelAnimationFrame(raf);
+            if (drawTimer) clearTimeout(drawTimer);
             raf = 0;
+            drawTimer = 0;
             if (pending) { pending.close(); pending = null; }
             if (decoder && decoder.state !== 'closed') { try { decoder.close(); } catch { /* */ } }
             decoder = null;

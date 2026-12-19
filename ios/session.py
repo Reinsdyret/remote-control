@@ -107,6 +107,7 @@ class Session:
         self._closed = False
         self._enabled = False             # the device is ready; may we touch it?
         self.last_error: str | None = None
+        self._spawning: asyncio.Task | None = None
         self._attempt_evt = asyncio.Event()  # set (and replaced) after every connect attempt
 
     # ---------- public ----------
@@ -190,6 +191,13 @@ class Session:
         self._enabled = False
         w = self._w
         self.drop("bridge stopper")
+        if self._spawning is not None and not self._spawning.done():
+            # Never cancel a spawn (CPython can hang cleaning up a half-created subprocess); it sees
+            # _closed and kills its own process.
+            try:
+                await asyncio.wait_for(asyncio.shield(self._spawning), 3)
+            except (asyncio.TimeoutError, Exception):
+                pass
         if w is not None:
             try:
                 await asyncio.wait_for(w.proc.wait(), 2)
@@ -197,26 +205,26 @@ class Session:
                 pass
 
     # ---------- internals ----------
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded(self) -> asyncio.Task | None:
+        """Start a worker (imports only, phone untouched) unless one is alive or being started."""
         if self._closed or not self._enabled:
-            return
-        if self._w is None or self._w.state == "dead":
-            asyncio.get_running_loop().create_task(self._spawn())
-
-    async def _spawn(self) -> _Worker:
+            return None
         if self._w is not None and self._w.state != "dead":
-            return self._w
+            return None
+        if self._spawning is None or self._spawning.done():
+            self._spawning = asyncio.get_running_loop().create_task(self._spawn())
+        return self._spawning
+
+    async def _spawn(self) -> None:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", WORKER, self.udid,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None,
-            start_new_session=False, limit=1 << 20)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None, limit=1 << 20)
         w = _Worker(proc)
         if self._closed or not self._enabled or (self._w is not None and self._w.state != "dead"):
-            w.kill()  # raced with drop()/another spawn
-            return self._w or w
+            w.kill()  # raced with drop()/close()
+            return
         self._w = w
         w.reader = asyncio.get_running_loop().create_task(self._read(w))
-        return w
 
     async def _read(self, w: _Worker) -> None:
         try:
@@ -327,7 +335,12 @@ class Session:
         log.warning("[%s] HID connect failed (%d): %s", self.udid[-6:], self._fails, err)
 
     async def _open_once(self) -> None:
-        w = self._w if self._w is not None and self._w.state != "dead" else await self._spawn()
+        spawning = self._ensure_loaded()
+        if spawning is not None:
+            await asyncio.shield(spawning)
+        w = self._w
+        if w is None or w.state == "dead":
+            raise SessionUnavailable("Fikk ikke startet hjelpeprosessen for iPhonen")
         if w.state == "open":
             return
         try:

@@ -75,6 +75,26 @@ def tuplify(v):
     return tuple(tuplify(x) for x in v) if isinstance(v, list) else v
 
 
+class _FakeTunnel:
+    rsd = True
+
+    async def aclose(self):
+        pass
+
+
+class _FakeService:
+    def __init__(self, rsd):
+        pass
+
+    async def connect(self):
+        pass
+
+    def __getattr__(self, name):
+        async def ok(*a, **k):
+            return None
+        return ok
+
+
 async def run(udid: str, mode: str):
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     from pymobiledevice3.remote.core_device.hid_service import IndigoHIDService
@@ -101,11 +121,17 @@ async def run(udid: str, mode: str):
         return
 
     t0 = time.monotonic()
-    tunnel = UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing_fallback=False)
     try:
-        rsd = await asyncio.wait_for(tunnel.aopen(), 25)
-        services = {"hid": IndigoHIDService(rsd)}
-        await asyncio.wait_for(services["hid"].connect(), 15)
+        if os.environ.get("IOS_FAKE_WORKER") == "1":  # tests only: no phone, every call succeeds
+            tunnel, rsd = _FakeTunnel(), None
+            classes = {name: _FakeService for name in classes}
+            services = {"hid": _FakeService(None)}
+            await asyncio.sleep(0.2)
+        else:
+            tunnel = UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing_fallback=False)
+            rsd = await asyncio.wait_for(tunnel.aopen(), 25)
+            services = {"hid": IndigoHIDService(rsd)}
+            await asyncio.wait_for(services["hid"].connect(), 15)
     except Exception as e:
         send({"fatal": f"{type(e).__name__}: {e}", "kind": classify(e)})
         return

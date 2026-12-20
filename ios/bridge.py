@@ -46,7 +46,7 @@ MSG = {
     "no-devmode": ("Utviklermodus er av. På iPhonen: Innstillinger → Personvern og sikkerhet → Utviklermodus → "
                    "slå på og velg «Start på nytt». Lås opp etter omstarten og trykk «Slå på»."),
     "no-ddi": "Klargjør utviklerverktøy på iPhonen (lastes ned første gang, krever internett) …",
-    "old-ios": "iOS {v} er for gammel. Oppdater iPhonen til iOS 17 eller nyere.",
+    "old-ios": "iOS {v} er for gammel for fjernstyring. Oppdater iPhonen til iOS 17.4 eller nyere.",
     "error": "Feil mot iPhonen: {e}",
 }
 
@@ -167,8 +167,10 @@ class Device:
                 if it.get("ScreenWidth") and it.get("ScreenHeight"):
                     w, h = int(it["ScreenWidth"]), int(it["ScreenHeight"])
                     self.screen = {"width": min(w, h), "height": max(w, h)}
-            major = int((self.ios_version or "0").split(".")[0])
-            if major < 17:
+            parts = [int(p) if p.isdigit() else 0 for p in (self.ios_version or "0").split(".")[:2]] + [0]
+            major, minor = parts[0], parts[1]
+            # Control needs the CoreDevice services (iOS 17+) over the userspace tunnel without root (iOS 17.4+).
+            if (major, minor) < (17, 4):
                 return self.set_state("error", MSG["old-ios"].format(v=self.ios_version))
             if not await ld.get_developer_mode_status():
                 if not self.devmode_revealed:

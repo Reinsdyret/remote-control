@@ -38,14 +38,61 @@ Ingen autostart, ingen åpne porter, ingen Funnel. Alt ligger i denne mappen.
   S/M/L øverst endrer størrelsen. Tastaturet ditt går bare til den aktive flisen, den med blå ramme
   og merket «tastatur». Klikk på en flis for å gjøre den aktiv.
 - **Mobil:** listen, og én enhet om gangen i fullskjerm med Tilbake/Hjem/Apper nederst.
+  Tastaturknappen øverst åpner skjermtastaturet og skriver på enheten (også på fliser på berøringsskjerm).
+  På Android sendes bokstaver, tall og vanlige tegn som taster. Andre tegn (æøå, emoji) går via
+  utklippstavlen, og nettleseren kan spørre om tilgang første gang. Tastaturer med forslag sender ett ord om gangen.
 - Under **⋯** på hver enhet: volum, av/på, skjerm av/på, skjermbilde, koble til på nytt,
   «Vis alle kontroller» (appens egen verktøylinje) og «Gi nytt navn».
 - Tannhjulet åpner innstillingene. Den gamle siden ligger under System → Avansert (`/?classic=1`).
 - Skal du ta opp en demo? Innstillinger → «Skjul sensitiv info» skjuler serienumre, brukernavn, IP-er og Tailscale-innlogginger i panelet. Mobilskjermene og den gamle siden vises som de er.
 - ♥ øverst (og Innstillinger → System → Støtt prosjektet) viser donasjonsadressene med kopier-knapp.
-- Demo uten innlogging og uten mobiler: `/panel/?demo` (5 falske enheter) eller `/panel/?demo=20` (opptil 60). Ingenting sendes til ekte mobiler.
+- Demo uten innlogging og uten mobiler: `/panel/?demo` (5 falske Android-enheter og tre iPhoner, der to venter på noe på telefonen) eller `/panel/?demo=20` (opptil 60 Android-enheter). Ingenting sendes til ekte mobiler.
+- iPhoner virker på samme måte. Se [iPhone](#iphone).
 - Testversjon for utvikling (egen database, uten innlogging, kun lokalt, uten Tailscale):
   `scripts/test-instance.sh start` gir http://127.0.0.1:8180/panel/, og `stop` sletter den igjen.
+
+## iPhone
+iPhoner koblet til med USB vises i samme liste som Android-mobilene og virker likt: samme fliser,
+størrelser, forstørring, ⋯-meny, navn, tastatur og fullskjerm på mobil. Der Android har en knapp,
+får iPhonen det nærmeste motstykket:
+- **Tilbake** → sveip inn fra venstre kant
+- **Hjem** → hjem-gest (sveip opp fra bunnen)
+- **Åpne apper** → appveksleren
+- **Volum** → volum
+- **Av/på-knapp** → sideknappen (lås)
+- **Skjerm av/på** → lås / vekk
+- **Skjermbilde** → bildet som vises akkurat nå, lagret som PNG av nettleseren
+- «Vis alle kontroller» finnes bare på Android (det er appens egen verktøylinje).
+
+**Det du trenger** (én gang):
+- USB-kabel til Mac-en. Lås opp iPhonen og trykk **Stol på** når den spør om denne datamaskinen.
+- **Utviklermodus** på iPhonen: Innstillinger → Personvern og sikkerhet → Utviklermodus. Start
+  iPhonen på nytt og bekreft. Valget dukker først opp etter at iPhonen har vært koblet til Mac-en.
+- **Kameratilgang** i macOS for terminalen du kjører `./start.sh` fra (macOS spør første gang).
+  Det er slik Mac-en får se iPhone-skjermen.
+- Ingen Xcode, ingen Apple-ID, ingen ny signering og ingenting installert på iPhonen. `./setup.sh`
+  installerer det Mac-en trenger (skal verifiseres: nøyaktig hvilke pakker).
+
+**Æøå:** sett iPhonens maskinvaretastatur til norsk: Innstillinger → Generelt → Tastatur →
+Maskinvaretastatur → Norsk. Tastene sendes som fysiske taster, så iPhonens oppsett avgjør hvilket
+tegn du får. Innlimt og lengre tekst går via iPhonens utklippstavle.
+
+**Faste oppgaver:** ingen. Etter omstart av iPhonen monteres utviklerdiskbildet automatisk igjen
+(skal verifiseres: av broen eller `start.sh`).
+
+**Kjente begrensninger:**
+- Mens skjermen vises, viser iOS en ren statuslinje med klokken 09:41. Det er bare kosmetisk.
+- Bildet kommer først. Berøring og taster er klare omtrent 15 sekunder etter (skal verifiseres),
+  fordi iPhonen nullstiller USB-tilkoblingen når opptaket starter. Prikken på flisen er gul til da.
+- Det bruker private Apple-grensesnitt (de samme som Xcode), kartlagt av pymobiledevice3. En
+  iOS- eller macOS-oppdatering kan ødelegge det til verktøyene er oppdatert.
+- Flere iPhoner samtidig, liggende apper og å dra ut og sette inn kabelen er ikke ferdig testet
+  (skal verifiseres).
+
+**Fjerne det:** `./uninstall.sh` fjerner iPhone-delene sammen med resten (skal verifiseres). På
+iPhonen slår du av Utviklermodus (Innstillinger → Personvern og sikkerhet → Utviklermodus) og kan
+nullstille tilliten med Innstillinger → Generelt → Overfør eller nullstill iPhone → Nullstill →
+Nullstill sted og personvern.
 
 ## Viktig å vite
 - Logg-proxyen sperrer disse knappene i appen (de gir feilmelding): **installere som tjeneste**

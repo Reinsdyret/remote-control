@@ -34,6 +34,23 @@ if nvm ls "$NODE_VERSION" >/dev/null 2>&1 && ask "Avinstallere Node $NODE_VERSIO
   nvm uninstall "$NODE_VERSION"
 fi
 
+# iPhone-støtte
+if [ -d "$IOS_DIR/.venv" ] || [ -d "$IOS_DIR/bin" ]; then
+  if ask "Slette iPhone-støttens Python-miljø og opptakshjelper (ios/.venv og ios/bin)?"; then
+    rm -rf "$IOS_DIR/.venv" "$IOS_DIR/bin"
+    echo "Slettet."
+  fi
+fi
+if [ -d "$HOME/.pymobiledevice3" ] && ask "Slette ~/.pymobiledevice3 (nedlastet utviklerdiskbilde for iPhone, ca. 20 MB)?"; then
+  rm -rf "$HOME/.pymobiledevice3"
+  echo "Slettet."
+fi
+if brew list uv >/dev/null 2>&1 && ask "Avinstallere uv (Homebrew), med cache og Python-versjoner uv har lastet ned? Svar nei hvis du bruker uv til annet."; then
+  uv cache clean >/dev/null 2>&1 || true
+  uv python uninstall --all >/dev/null 2>&1 || true
+  brew uninstall uv && brew cleanup uv >/dev/null 2>&1
+fi
+
 # 4. Data i prosjektmappen
 if ask "Slette app/, data/, state/, logs/ og run/ i $DIR (inkl. logger)?"; then
   rm -rf "$DIR/app" "$DIR/data" "$DIR/state" "$DIR/logs" "$DIR/run"
@@ -44,7 +61,7 @@ fi
 echo
 echo "== Sporsøk (skal være tomt) =="
 find ~/Library/LaunchAgents /Library/LaunchDaemons ~/.local ~/.config ~/Library/Caches ~/Library/Application\ Support \
-  -maxdepth 3 \( -iname '*tailscale*' -o -iname '*WsScrcpyWeb*' \) 2>/dev/null
+  -maxdepth 3 \( -iname '*tailscale*' -o -iname '*WsScrcpyWeb*' -o -iname '*pymobiledevice3*' \) 2>/dev/null
 launchctl list 2>/dev/null | grep -i tailscale
 echo "(ferdig)"
 
@@ -57,5 +74,10 @@ cat <<'EOF'
 3. På mobilen din: avinstaller Tailscale-appen om du ikke vil ha den.
 4. Valgfritt: trekk tilbake USB-feilsøking på de styrte mobilene
    (Utvikleralternativer → Tilbakekall USB-feilsøkingsautorisasjoner).
-5. Til slutt kan hele prosjektmappen slettes (rm -rf på mappen du kjørte skriptene fra).
+5. iPhoner: Utviklermodus kan slås av på telefonen (Innstillinger → Personvern og sikkerhet →
+   Utviklermodus). For å fjerne «Stol på» for Mac-en: Innstillinger → Generelt → Overfør eller
+   tilbakestill iPhone → Tilbakestill → Nullstill sted og personvern.
+6. macOS: fjern Kamera-tilgangen for terminalen om du ikke vil ha den
+   (Systeminnstillinger → Personvern og sikkerhet → Kamera).
+7. Til slutt kan hele prosjektmappen slettes (rm -rf på mappen du kjørte skriptene fra).
 EOF

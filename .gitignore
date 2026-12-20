@@ -20,3 +20,6 @@ node_modules/
 *.swp
 .vscode/
 .idea/
+
+# Claude Code agent worktrees
+.claude/worktrees/

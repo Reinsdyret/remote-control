@@ -137,6 +137,7 @@
         return showId(udid);
     }
     function prettyModel(d) {
+        if (d.platform === 'ios') return d['ro.product.model'] || 'iPhone';
         const man = d['ro.product.manufacturer'] || '';
         const model = d['ro.product.model'] || '';
         const m = model.toLowerCase().startsWith(man.toLowerCase()) ? model : `${cap(man)} ${model}`;
@@ -146,14 +147,31 @@
     function subOf(udid) {
         const d = state.devices.get(udid);
         if (!d) return 'Ikke tilkoblet';
+        if (isIosDev(d) && d.state !== 'device') return iosNotReady(d);
         if (d.state === 'unauthorized') return 'Godkjenn USB-feilsøking på mobilen';
         if (d.state !== 'device') return 'Frakoblet';
         const parts = [];
         if (state.labels[serialOf(d)] && d['ro.product.model']) parts.push(prettyModel(d));
-        if (d['ro.build.version.release']) parts.push(`Android ${d['ro.build.version.release']}`);
+        if (isIosDev(d)) { if (d.ios && d.ios.iosVersion) parts.push(`iOS ${d.ios.iosVersion}`); }
+        else if (d['ro.build.version.release']) parts.push(`Android ${d['ro.build.version.release']}`);
         return parts.join(' · ') || showId(udid);
     }
     const isOnline = (udid) => state.devices.get(udid)?.state === 'device';
+    // iPhone eller Android? Mangler platform, er det Android (eldre proxy).
+    const isIosDev = (d) => !!d && d.platform === 'ios';
+    const isIos = (udid) => isIosDev(state.devices.get(udid));
+    // iPhone som venter på noe fra brukeren eller oppstart (gul prikk), i motsetning til feil
+    const IOS_WAIT = new Set(['unpaired', 'locked', 'no-devmode', 'no-ddi', 'starting']);
+    const IOS_STATE_TEXT = {
+        unpaired: 'Lås opp iPhonen og trykk «Stol på»',
+        locked: 'Lås opp iPhonen',
+        'no-devmode': 'Slå på Utviklermodus på iPhonen',
+        'no-ddi': 'Gjør klar utviklerverktøy på iPhonen …',
+        starting: 'Starter …',
+        error: 'Feil med iPhonen',
+    };
+    const iosNotReady = (d) => (d.ios && d.ios.message) || IOS_STATE_TEXT[d.state] || 'Frakoblet';
+    const needsAction = (d) => !!d && (d.state === 'unauthorized' || (isIosDev(d) && IOS_WAIT.has(d.state)));
 
     async function loadLabels() {
         if (DEMO) return;
@@ -245,16 +263,19 @@
             setTimeout(() => setStatus(e, 'live'), 400);
             return;
         }
+        const ios = isIos(e.udid);
         clearTimeout(e.timer);
         e.timer = setTimeout(() => {
             if ((e.status === 'connecting' || e.status === 'waiting') && state.open.has(e.udid)) {
                 stopHandle(e);
-                setStatus(e, 'error', 'Fikk ikke bilde innen 15 sekunder. Er skjermen låst, eller er mobilen opptatt?');
+                setStatus(e, 'error', ios ? 'Fikk ikke bilde innen 15 sekunder. Er iPhonen låst, eller er den opptatt?'
+                    : 'Fikk ikke bilde innen 15 sekunder. Er skjermen låst, eller er mobilen opptatt?');
             }
         }, 15000);
         const container = h('div', { class: 'stream' });
         e.stream.replaceWith(container);
         e.stream = container;
+        if (ios) return startIosStream(e, container);
         try {
             e.handle = window.WsScrcpy.startStream(container, e.udid, {
                 // Biblioteket antar ws:// og port 80 hvis vi ikke sier noe, som feiler bak HTTPS (Tailscale)
@@ -291,6 +312,88 @@
         }
     }
 
+    // Tastaturet går til samme enhet som på Android: den aktive flisen (PC) eller den som vises (mobil).
+    // Aldri mens du skriver i et av panelets egne tekstfelt.
+    function keyboardTarget(e) {
+        const a = document.activeElement;
+        if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return false;
+        return isMobile() ? e === state.viewer : e.udid === state.active;
+    }
+
+    // iPhone: eget bibliotek (panel/ios-player.js og ios-input.js), samme statusflyt som Android.
+    // TODO: send kvalitet (computeMaxSize/profile) videre når IosPlayer får slike valg.
+    function startIosStream(e, container) {
+        if (!window.IosPlayer || !window.IosInput) {
+            clearTimeout(e.timer);
+            e.autoRetry = false;
+            setStatus(e, 'error', 'iPhone-støtten er ikke lastet (ios-player.js / ios-input.js mangler).');
+            return;
+        }
+        const udid = e.udid;
+        let player = null;
+        let input = null;
+        let lastNote = '';
+        e.ctl = null;
+        try {
+            player = window.IosPlayer.start(container, {
+                udid,
+                onConnect: (info) => {
+                    e.info = info ? `${String(info.codec).toUpperCase()} · ${info.resolution}` : '';
+                    setStatus(e, 'waiting');
+                    applyKeyboard();
+                    const poll = setInterval(() => {
+                        if (e.status !== 'waiting') return clearInterval(poll);
+                        const c = (player && player.canvas) || e.el.querySelector('.video-layer');
+                        const sz = player && player.getVideoSize ? player.getVideoSize() : null;
+                        if ((sz && sz.width > 0) || (c && c.width && (c.width !== 300 || c.height !== 150))) { clearInterval(poll); setStatus(e, 'live'); }
+                    }, 150);
+                },
+                onDisconnect: () => { if (state.open.has(udid)) setStatus(e, 'stopped'); },
+                onError: (err) => {
+                    if (!state.open.has(udid)) return;
+                    setStatus(e, isOnline(udid) ? 'error' : 'offline', err && (err.message || String(err)));
+                },
+                onStatus: (s) => {
+                    const msg = typeof s === 'string' ? s : s && s.message;
+                    if (!state.open.has(udid)) return;
+                    // 'ok' = et tidligere problem (f.eks. no-frames) er borte: ikke vis som feil
+                    if (s && s.state === 'ok') { if (lastNote && e.status === 'live') toast(`${nameOf(udid)}: bildet er tilbake`); lastNote = null; return; }
+                    if (!msg) return;
+                    if (e.status === 'connecting' || e.status === 'waiting') setStatus(e, e.status, msg);
+                    else if (msg !== lastNote) toast(`${nameOf(udid)}: ${msg}`, true);
+                    lastNote = msg;
+                },
+            });
+            input = window.IosInput.attach(e.stage, {
+                udid,
+                getVideoRect: () => {
+                    const c = (player && player.canvas) || e.el.querySelector('.video-layer');
+                    return (c || e.stage).getBoundingClientRect();
+                },
+                isActive: () => state.open.get(udid) === e && keyboardTarget(e),
+                onStatus: (s) => {
+                    const st = typeof s === 'string' ? s : s && s.state;
+                    if (!st || e.ctl === st) return;
+                    e.ctl = st;
+                    if (st === 'error' && s && s.message) toast(`${nameOf(udid)}: ${s.message}`, true);
+                    renderTileHead(e);
+                },
+            });
+        } catch (err) {
+            try { if (input) input.detach(); } catch { /* */ }
+            try { if (player) player.stop(); } catch { /* */ }
+            setStatus(e, 'error', err.message);
+            return;
+        }
+        e.handle = {
+            ios: true, player, input,
+            stop() {
+                try { input.detach(); } catch { /* allerede borte */ }
+                player.stop();
+            },
+        };
+    }
+
     function stopHandle(e) {
         if (e.handle) {
             e.autoRetry = false;
@@ -303,7 +406,23 @@
     function toolbarButton(e, title) {
         return e.el.querySelector(`.control-buttons-list [title="${title}"]`);
     }
+    // Androids knapper → nærmeste iPhone-motstykke: [knappenavn i ios-input, tekst]
+    const IOS_BUTTON = {
+        Back: ['back', 'Tilbake (sveip fra venstre kant)'],
+        Home: ['home', 'Hjem (hjem-gest)'],
+        Overview: ['app-switcher', 'Appveksler'],
+        'Volume up': ['volume-up', 'Volum opp'],
+        'Volume down': ['volume-down', 'Volum ned'],
+        Power: ['lock', 'Lås (sideknappen)'],
+    };
+    function iosButton(e, name, label) {
+        if (DEMO) return toast(`${label || name} → ${nameOf(e.udid)}`);
+        const input = e.handle && e.handle.input;
+        if (!input) return toast('Ikke tilkoblet ennå', true);
+        try { input.sendButton(name); } catch (err) { toast(`Klarte ikke: ${err.message}`, true); }
+    }
     function pressKey(e, title) {
+        if (isIos(e.udid) && IOS_BUTTON[title]) return iosButton(e, ...IOS_BUTTON[title]);
         if (DEMO) return toast(`${title} → ${nameOf(e.udid)}`);
         const b = toolbarButton(e, title);
         if (!b) return toast('Ikke tilkoblet ennå', true);
@@ -340,7 +459,10 @@
         const ov = e.overlay;
         ov.replaceChildren();
         ov.hidden = status === 'live';
-        if (status === 'connecting' || status === 'waiting') ov.append(h('div', { class: 'spinner' }), h('div', { class: 'msg', text: status === 'waiting' ? 'Venter på bilde …' : 'Kobler til …' }));
+        if (status === 'connecting' || status === 'waiting') {
+            ov.append(h('div', { class: 'spinner' }), h('div', { class: 'msg', text: status === 'waiting' ? 'Venter på bilde …' : 'Kobler til …' }));
+            if (msg) ov.append(h('div', { class: 'msg note', text: shortMsg(msg) })); // f.eks. «Lås opp iPhonen»
+        }
         else if (status === 'offline') ov.append(h('div', { class: 'msg' }, h('b', { text: 'Frakoblet' }), 'Kobles til automatisk når enheten er tilbake.'));
         else if (status === 'error' || status === 'stopped') {
             ov.append(
@@ -368,7 +490,7 @@
     function openDevice(udid, { quiet = false } = {}) {
         if (!isOnline(udid)) {
             const d = state.devices.get(udid);
-            if (!quiet) toast(d && d.state === 'unauthorized' ? 'Trykk «Tillat» på mobilen først' : 'Enheten er ikke tilkoblet', true);
+            if (!quiet) toast(isIosDev(d) ? iosNotReady(d) : d && d.state === 'unauthorized' ? 'Trykk «Tillat» på mobilen først' : 'Enheten er ikke tilkoblet', true);
             return;
         }
         if (isMobile()) return openViewer(udid);
@@ -419,27 +541,133 @@
         el.append(head, stage, foot);
         const e = makeEntry(udid, el, stage);
         e.head = head;
-        foot.append(
-            iconBtn('back', 'Tilbake', () => pressKey(e, 'Back')),
-            iconBtn('home', 'Hjem', () => pressKey(e, 'Home')),
-            iconBtn('recents', 'Åpne apper', () => pressKey(e, 'Overview')),
-        );
+        if (isIos(udid)) el.classList.add('ios');
+        foot.append(...navButtons(e));
         el.addEventListener('pointerdown', () => activate(udid), true);
         return e;
     }
 
+    // Tilbake/Hjem/Åpne apper. På iPhone: kantsveip, hjem-gest og appveksler.
+    function navButtons(e) {
+        const ios = isIos(e.udid);
+        return [
+            iconBtn('back', ios ? IOS_BUTTON.Back[1] : 'Tilbake', () => pressKey(e, 'Back')),
+            iconBtn('home', ios ? IOS_BUTTON.Home[1] : 'Hjem', () => pressKey(e, 'Home')),
+            iconBtn('recents', ios ? IOS_BUTTON.Overview[1] : 'Åpne apper', () => pressKey(e, 'Overview')),
+        ];
+    }
+
+    // ---------- skjermtastatur (mobil og berøringsskjerm) ----------
+    // iPhone: ios-input.js har sitt eget skjulte felt (showKeyboard). Android: et skjult felt her. Skjermtastaturer sender
+    // sjelden brukbare keydown (keyCode 229, code ''), så vi leser hva som havner i feltet og sender det som taster
+    // til appens tastaturfangst (den lytter på document.body og bruker event.code). Tegn som ikke finnes på et
+    // amerikansk tastatur (æøå, emoji) går via utklippstavlen: appens «push host clipboard»-knapp, så Ctrl+V.
+    const touchDevice = () => matchMedia('(hover: none), (pointer: coarse)').matches;
+    const KB_SENTINEL = '​'.repeat(8); // lar Backspace i et «tomt» felt gi en hendelse
+    const US_SHIFT = { '~': '`', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/' };
+    const US_CODE = { '`': 'Backquote', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', ' ': 'Space', '\n': 'Enter' };
+    function charKey(ch) {
+        if (/^[a-z]$/.test(ch)) return { code: `Key${ch.toUpperCase()}`, shift: false };
+        if (/^[A-Z]$/.test(ch)) return { code: `Key${ch}`, shift: true };
+        if (/^[0-9]$/.test(ch)) return { code: `Digit${ch}`, shift: false };
+        if (US_CODE[ch]) return { code: US_CODE[ch], shift: false };
+        if (US_SHIFT[ch]) return { code: charKey(US_SHIFT[ch]).code, shift: true };
+        return null;
+    }
+    function androidTap(code, { shift = false, ctrl = false } = {}) {
+        for (const type of ['keydown', 'keyup']) {
+            document.body.dispatchEvent(new KeyboardEvent(type, { code, shiftKey: shift, ctrlKey: ctrl, bubbles: true, cancelable: true }));
+        }
+    }
+    // Alt sendes i rekkefølge, også rundt utklippstavle-veien som er asynkron
+    function androidQueue(e, fn) { e.kbq = (e.kbq || Promise.resolve()).then(fn).catch(() => { /* neste kan likevel gå */ }); }
+    function androidType(e, text) {
+        let rest = '';
+        const flushRest = () => {
+            if (!rest) return;
+            const t = rest;
+            rest = '';
+            androidQueue(e, () => androidPaste(e, t));
+        };
+        for (const ch of text) {
+            const k = charKey(ch);
+            if (!k) { rest += ch; continue; }
+            flushRest();
+            androidQueue(e, () => androidTap(k.code, { shift: k.shift }));
+        }
+        flushRest();
+    }
+    async function androidPaste(e, text) {
+        const b = toolbarButton(e, 'push host clipboard to device');
+        if (!b || !navigator.clipboard || !navigator.clipboard.writeText) return toast(`Klarte ikke å sende «${text}»`, true);
+        try { await navigator.clipboard.writeText(text); } catch { return toast(`Klarte ikke å sende «${text}» (utklippstavlen er sperret)`, true); }
+        b.click();
+        await new Promise((r) => setTimeout(r, 400)); // appen leser utklippstavlen og sender den før vi limer inn
+        androidTap('KeyV', { ctrl: true });
+    }
+    function androidKeyboard(e) {
+        const kb = keepKeys(h('input', {
+            class: 'soft-kb', type: 'text', autocomplete: 'off', autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false',
+            enterkeyhint: 'enter', 'aria-label': 'Skjermtastatur', tabindex: '-1',
+        }));
+        let composing = false;
+        const reset = () => { kb.value = KB_SENTINEL; try { kb.setSelectionRange(KB_SENTINEL.length, KB_SENTINEL.length); } catch { /* */ } };
+        const flush = () => {
+            const v = kb.value;
+            if (v === KB_SENTINEL) return;
+            let p = 0;
+            while (p < KB_SENTINEL.length && p < v.length && v[p] === KB_SENTINEL[p]) p++;
+            const del = KB_SENTINEL.length - p;
+            const ins = v.slice(p).replace(/​/g, '');
+            for (let i = 0; i < del; i++) androidQueue(e, () => androidTap('Backspace'));
+            if (ins) androidType(e, ins);
+            reset();
+        };
+        kb.addEventListener('compositionstart', () => { composing = true; });
+        kb.addEventListener('compositionend', () => { composing = false; setTimeout(flush, 0); });
+        kb.addEventListener('input', (ev) => { if (!composing && !ev.isComposing) flush(); });
+        kb.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); flush(); androidQueue(e, () => androidTap('Enter')); }
+        });
+        kb.addEventListener('blur', () => { composing = false; flush(); });
+        kb.addEventListener('focus', reset);
+        reset();
+        e.el.append(kb);
+        return kb;
+    }
+    function toggleSoftKeyboard(e) {
+        if (DEMO) return toast(`Skjermtastatur → ${nameOf(e.udid)}`);
+        if (isIos(e.udid)) {
+            const input = e.handle && e.handle.input;
+            if (!input || !input.showKeyboard) return toast('Ikke tilkoblet ennå', true);
+            const own = [...document.querySelectorAll('input[data-ios-keyboard]')].find((i) => i.dataset.iosKeyboard === e.udid);
+            if (own && document.activeElement === own) return own.blur();
+            return input.showKeyboard();
+        }
+        if (e.status !== 'live' || !toolbarButton(e, 'Back')) return toast('Ikke tilkoblet ennå', true);
+        const kb = e.kb || (e.kb = androidKeyboard(e));
+        if (document.activeElement === kb) kb.blur(); else kb.focus();
+    }
+    // pointerdown hindres så feltet ikke mister fokus før klikket (da ville knappen bare åpnet tastaturet igjen)
+    const softKbBtn = (e) => h('button', {
+        class: 'icon-btn', type: 'button', title: 'Skjermtastatur', 'aria-label': 'Skjermtastatur',
+        onpointerdown: (ev) => ev.preventDefault(), onclick: () => toggleSoftKeyboard(e),
+    }, icon('keyboard'));
+
     function renderTileHead(e) {
         if (!e.head) return renderViewerBar();
         const multi = state.open.size > 1;
-        const dotClass = e.status === 'live' ? 'online' : '';
+        const ctlWait = e.status === 'live' && (e.ctl === 'reconnecting' || e.ctl === 'connecting');
+        const dotClass = ctlWait ? 'pending' : e.status === 'live' ? 'online' : '';
         e.head.replaceChildren(...[
-            h('span', { class: `dot ${dotClass}`, title: statusText(e) }),
+            h('span', { class: `dot ${dotClass}`, title: ctlWait ? 'Bildet er klart, styringen kobler til …' : statusText(e) }),
             h('span', { class: 'title', title: nameOf(e.udid), text: nameOf(e.udid) }),
             multi && e.udid === state.active ? h('span', { class: 'kbd', title: 'Tastaturet ditt går til denne enheten', text: 'tastatur' }) : null,
             iconBtn(e.el.classList.contains('zoom') ? 'shrink' : 'expand', e.el.classList.contains('zoom') ? 'Forminsk' : 'Forstørr', () => {
                 e.el.classList.toggle('zoom');
                 renderTileHead(e);
             }),
+            touchDevice() ? softKbBtn(e) : null,
             iconBtn('more', 'Mer', (ev) => openMenu(ev.currentTarget, deviceMenu(e))),
             iconBtn('close', 'Lukk', () => closeDevice(e.udid)),
         ].filter(Boolean));
@@ -447,6 +675,7 @@
     const statusText = (e) => ({ live: 'Tilkoblet', waiting: 'Venter på bilde', connecting: 'Kobler til', offline: 'Frakoblet', error: 'Feil', stopped: 'Stoppet' })[e.status] || '';
 
     function deviceMenu(e) {
+        if (isIos(e.udid)) return iosDeviceMenu(e);
         const d = state.devices.get(e.udid);
         const asleep = d && d['screen.state'] === 'asleep';
         return [
@@ -465,7 +694,83 @@
         ];
     }
 
+    // Samme meny som Android, med iPhone-motstykker. Bare appens skjulte verktøylinje finnes ikke.
+    function iosDeviceMenu(e) {
+        const asleep = !!e.iosAsleep;
+        return [
+            { label: e.info ? `${nameOf(e.udid)} · ${e.info}` : nameOf(e.udid) },
+            { icon: 'volUp', text: 'Volum opp', run: () => pressKey(e, 'Volume up') },
+            { icon: 'volDown', text: 'Volum ned', run: () => pressKey(e, 'Volume down') },
+            { icon: 'power', text: 'Av/på-knapp (lås)', run: () => pressKey(e, 'Power') },
+            { icon: 'screen', text: asleep ? 'Slå på skjermen' : 'Slå av skjermen (lås)', run: () => sleepWake(e.udid, asleep ? 'wake' : 'sleep') },
+            { icon: 'camera', text: 'Ta skjermbilde', run: () => iosScreenshot(e) },
+            '-',
+            { icon: 'refresh', text: 'Koble til på nytt', run: () => startStream(e) },
+            { icon: 'tools', text: 'Vis alle kontroller', disabled: true, title: 'Finnes bare på Android: det er scrcpy-appens egen verktøylinje. Alle iPhone-knappene ligger allerede i denne menyen og nederst på skjermen.' },
+            { icon: 'edit', text: 'Gi nytt navn', run: () => rename(e.udid) },
+            '-',
+            { icon: 'close', text: isMobile() ? 'Tilbake til listen' : 'Lukk', danger: true, run: () => (isMobile() ? closeViewer() : closeDevice(e.udid)) },
+        ];
+    }
+
+    // Skjermbilde på iPhone: siste bilde fra lerretet, lagret som PNG i nettleseren
+    function iosScreenshot(e) {
+        if (DEMO) return toast(`Skjermbilde → ${nameOf(e.udid)}`);
+        const c = (e.handle && e.handle.player && e.handle.player.canvas) || e.el.querySelector('canvas.video-layer');
+        if (!c || e.status !== 'live' || !c.width) return toast('Ikke noe bilde ennå', true);
+        const p = (n) => String(n).padStart(2, '0');
+        const t = new Date();
+        const stamp = `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}_${p(t.getHours())}-${p(t.getMinutes())}-${p(t.getSeconds())}`;
+        const base = nameOf(e.udid).replace(/[^\p{L}\p{N} ._-]+/gu, '_').trim() || 'iphone';
+        try {
+            c.toBlob((blob) => {
+                if (!blob) return toast('Klarte ikke å lage skjermbilde', true);
+                const url = URL.createObjectURL(blob);
+                const a = h('a', { href: url, download: `${base} ${stamp}.png` });
+                document.body.append(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+                toast('Skjermbilde lagret');
+            }, 'image/png');
+        } catch (err) { toast(`Klarte ikke å lage skjermbilde (${err.message})`, true); }
+    }
+
+    // iPhone har ikke appens sleep-wake: sideknappen låser og vekker. Uten åpen strøm kobles styringen til en kort stund.
+    function iosSleepWake(udid, action) {
+        const e = state.open.get(udid);
+        if (e) e.iosAsleep = action === 'sleep';
+        if (DEMO) return toast(`Skjerm ${action === 'wake' ? 'på' : 'av'} → ${nameOf(udid)}`);
+        if (e && e.handle && e.handle.input) return iosButton(e, 'lock');
+        if (!window.IosInput) return toast('iPhone-støtten er ikke lastet', true);
+        toast('Kobler til iPhonen …');
+        let input = null;
+        let done = false;
+        const finish = (ok) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (ok) { try { input.sendButton('lock'); } catch (err) { toast(`Klarte ikke: ${err.message}`, true); } }
+            else toast('Fikk ikke kontakt med iPhonen', true);
+            setTimeout(() => { try { if (input) input.detach(); } catch { /* */ } }, 1500);
+        };
+        const timer = setTimeout(() => finish(false), 30000);
+        try {
+            input = window.IosInput.attach(h('div'), {
+                udid,
+                getVideoRect: () => new DOMRect(0, 0, 1, 1),
+                isActive: () => false,
+                onStatus: (s) => {
+                    const st = typeof s === 'string' ? s : s && s.state;
+                    if (st === 'ready') finish(true);
+                    else if (st === 'error') finish(false);
+                },
+            });
+        } catch (err) { done = true; clearTimeout(timer); toast(`Klarte ikke: ${err.message}`, true); }
+    }
+
     async function sleepWake(udid, action) {
+        if (isIos(udid)) return iosSleepWake(udid, action);
         if (DEMO) return toast(`Skjerm ${action === 'wake' ? 'på' : 'av'}`);
         try {
             const r = await api('/api/devices/sleep-wake', { method: 'POST', body: JSON.stringify({ udid, action }) });
@@ -484,11 +789,8 @@
         el.append(bar, stage, nav);
         const e = makeEntry(udid, el, stage);
         e.bar = bar;
-        nav.append(
-            iconBtn('back', 'Tilbake', () => pressKey(e, 'Back')),
-            iconBtn('home', 'Hjem', () => pressKey(e, 'Home')),
-            iconBtn('recents', 'Åpne apper', () => pressKey(e, 'Overview')),
-        );
+        if (isIos(udid)) el.classList.add('ios');
+        nav.append(...navButtons(e));
         document.body.append(el);
         state.viewer = e;
         state.open.set(udid, e);
@@ -502,6 +804,7 @@
         e.bar.replaceChildren(
             iconBtn('back', 'Tilbake til listen', () => history.back()),
             h('div', { class: 'title' }, h('div', { class: 'name', text: nameOf(e.udid) }), h('div', { class: 'sub', text: statusText(e) })),
+            softKbBtn(e),
             iconBtn('more', 'Mer', (ev) => openMenu(ev.currentTarget, deviceMenu(e))),
         );
     }
@@ -526,6 +829,7 @@
         for (const it of items) {
             if (it === '-') menuEl.append(h('hr'));
             else if (it.label) menuEl.append(h('div', { class: 'label', text: it.label }));
+            else if (it.disabled) menuEl.append(h('button', { type: 'button', class: 'disabled', 'aria-disabled': 'true', title: it.title }, icon(it.icon), it.text));
             else menuEl.append(h('button', { type: 'button', class: it.danger ? 'danger' : '', onclick: () => { closeMenu(); it.run(); } }, icon(it.icon), it.text));
         }
         document.body.append(menuEl);
@@ -683,7 +987,7 @@
                 state.sidebar = !state.sidebar; store.set('sidebar', state.sidebar);
                 ui.body.classList.toggle('no-sidebar', !state.sidebar);
             }, { class: 'only-desktop' }),
-            h('div', { class: 'brand' }, h('span', { class: 'logo' }, icon('phone')), 'remote-betting'),
+            h('div', { class: 'brand' }, h('span', { class: 'logo' }, icon('phone')), 'remote-control'),
             h('div', { class: 'summary' },
                 h('span', { class: `live-dot ${state.trackerOnline || DEMO ? 'on' : ''}`, title: state.trackerOnline ? 'Tilkoblet serveren' : 'Ikke kontakt med serveren' }),
                 ' ', h('b', { text: String(online) }), ` ${online === 1 ? 'enhet' : 'enheter'}`,
@@ -701,7 +1005,7 @@
         ui.list.replaceChildren();
         if (!rows.length) {
             ui.list.append(h('li', { class: 'empty-list' },
-                state.devices.size ? 'Ingen treff.' : 'Ingen enheter funnet. Koble en mobil til med USB og slå på USB-feilsøking.'));
+                state.devices.size ? 'Ingen treff.' : 'Ingen enheter funnet. Koble en mobil til med USB og slå på USB-feilsøking (Android) eller trykk «Stol på» (iPhone).'));
             return;
         }
         const many = rows.length > 6;
@@ -710,7 +1014,7 @@
             const group = isOnline(udid) ? 'Tilkoblet' : 'Ikke tilgjengelig';
             if (many && group !== lastGroup) { ui.list.append(h('li', { class: 'group', text: group })); lastGroup = group; }
             const open = state.open.has(udid);
-            const cls = ['dev', isOnline(udid) ? 'online' : 'offline', d.state === 'unauthorized' ? 'unauthorized' : '', open ? 'open' : '',
+            const cls = ['dev', isOnline(udid) ? 'online' : 'offline', needsAction(d) ? 'unauthorized' : '', isIosDev(d) ? 'ios' : '', open ? 'open' : '',
                 open && state.active === udid && state.open.size > 1 ? 'active' : ''].join(' ');
             ui.list.append(h('li', { class: cls, title: privacy() ? nameOf(udid) : udid, onclick: () => openDevice(udid) },
                 h('span', { class: 'avatar' }, icon('phone'), h('span', { class: 'dot' })),
@@ -929,6 +1233,8 @@
                     });
                     if (!r.ok) throw new Error(r.status === 429 ? 'For mange forsøk. Vent litt.' : 'Feil brukernavn eller passord.');
                     pass.value = '';
+                    // Strømmebiblioteket ble avvist før innlogging: last siden på nytt med den nye økten
+                    if (!window.WsScrcpy) { location.reload(); return; }
                     start();
                 } catch (e2) {
                     err.textContent = e2.message;
@@ -936,7 +1242,7 @@
                 }
             },
         },
-            h('div', { class: 'brand' }, h('span', { class: 'logo' }, icon('phone')), h('h1', { text: 'remote-betting' })),
+            h('div', { class: 'brand' }, h('span', { class: 'logo' }, icon('phone')), h('h1', { text: 'remote-control' })),
             h('p', { text: 'Logg inn for å se enhetene dine.' }),
             h('label', { class: 'field' }, 'Brukernavn', user),
             h('label', { class: 'field' }, 'Passord', pass),
@@ -980,7 +1286,19 @@
         const iv = setInterval(tick, 10000);
         tick();
         const apps = Array.from({ length: 12 }, (_, i) => h('span', { class: 'demo-app', style: `background:hsl(${(hue + i * 37) % 360} 55% 52%)` }));
-        return h('div', { class: 'demo-screen', style: `background:linear-gradient(165deg,hsl(${hue} 45% 28%),hsl(${(hue + 60) % 360} 40% 12%))` },
+        if (isIos(udid)) {
+            // iPhone: Dynamic Island, avrundede hjørner, dock og hjem-strek
+            const dock = Array.from({ length: 4 }, (_, i) => h('span', { class: 'demo-app', style: `background:hsl(${(hue + 180 + i * 41) % 360} 60% 55%)` }));
+            return h('div', { class: 'demo-screen ios', style: `background:linear-gradient(170deg,hsl(${hue} 55% 42%),hsl(${(hue + 90) % 360} 50% 16%))` },
+                h('div', { class: 'demo-status' }, small, h('span', { class: 'demo-island' }), h('span', { text: '●●●● 87%' })),
+                clock,
+                h('div', { class: 'demo-name', text: nameOf(udid) }),
+                h('div', { class: 'demo-apps' }, ...apps.slice(0, 8)),
+                h('div', { class: 'demo-dock' }, ...dock),
+                h('div', { class: 'demo-label', text: 'DEMO – ikke en ekte iPhone' }),
+                h('div', { class: 'demo-homebar' }));
+        }
+        return h('div', { class: 'demo-screen', style:`background:linear-gradient(165deg,hsl(${hue} 45% 28%),hsl(${(hue + 60) % 360} 40% 12%))` },
             h('div', { class: 'demo-status' }, small, h('span', { text: '▂▄▆ 87%' })),
             clock,
             h('div', { class: 'demo-name', text: nameOf(udid) }),
@@ -1007,28 +1325,43 @@
         state.labels = {};
         fake.forEach(([udid], i) => { if (i % 3 !== 2) state.labels[udid] = `Demo ${String(i + 1).padStart(2, '0')}`; });
         for (const [udid, man, model, rel, st] of fake) {
-            state.devices.set(udid, { udid, state: st, 'ro.serialno': udid, 'ro.product.manufacturer': man, 'ro.product.model': model, 'ro.build.version.release': rel });
+            state.devices.set(udid, { udid, platform: 'android', state: st, 'ro.serialno': udid, 'ro.product.manufacturer': man, 'ro.product.model': model, 'ro.build.version.release': rel });
         }
+        // iPhones i tillegg, i samme form som proxyen gir dem: én klar og to som venter på noe på telefonen
+        const iphones = [
+            ['00008110-000A1B2CDEMO401E', 'iPhone 14', 'device', null],
+            ['00008101-000A3D2EDEMO0A1F', 'iPhone 12', 'unpaired', 'Lås opp iPhonen og trykk «Stol på»'],
+            ['00008120-0012345EDEMO2C3A', 'iPhone 15', 'no-devmode', 'Slå på Utviklermodus: Innstillinger → Personvern og sikkerhet → Utviklermodus'],
+        ];
+        for (const [udid, model, st, message] of iphones) {
+            state.devices.set(udid, {
+                udid, platform: 'ios', state: st, 'ro.serialno': udid, 'ro.product.manufacturer': 'Apple', 'ro.product.model': model,
+                ios: { iosVersion: '26.3.1', name: 'iPhone', screen: { width: 1170, height: 2532 }, message },
+            });
+        }
+        state.labels[iphones[0][0]] = 'Demo iPhone';
         state.trackerOnline = true;
         onDevicesChanged();
-        if (!isMobile() && !state.open.size) fake.filter((f) => f[4] === 'device').slice(0, 2).forEach((f) => openDevice(f[0]));
+        if (!isMobile() && !state.open.size) [fake.find((f) => f[4] === 'device')[0], iphones[0][0]].forEach((u) => openDevice(u));
     }
 
     mq.addEventListener('change', () => { if (ui) { closeAll(); if (state.viewer) closeViewer(true); renderAll(); } });
 
     (async function init() {
-        if (!window.WsScrcpy && !DEMO) {
-            document.getElementById('app').replaceChildren(h('p', { text: 'Fant ikke strømmebiblioteket (ws-scrcpy.umd.js).' }));
-            return;
-        }
         if (DEMO) return start();
+        // Innlogging sjekkes FØRST: appen gir bare ut strømmebiblioteket (ws-scrcpy.umd.js) til
+        // innloggede, så uten gyldig økt (f.eks. etter omstart) mangler det og innloggingen må vises.
         try {
             await ensureToken();
             const who = await me();
             if (who && who.authEnabled && !who.user) return showLogin();
-            start();
         } catch {
-            showLogin();
+            return showLogin();
         }
+        if (!window.WsScrcpy) {
+            document.getElementById('app').replaceChildren(h('p', { text: 'Fant ikke strømmebiblioteket (ws-scrcpy.umd.js). Last siden på nytt.' }));
+            return;
+        }
+        start();
     })();
 })();

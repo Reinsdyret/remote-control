@@ -1,6 +1,6 @@
-# remote-betting
+# remote-control
 
-See and control the Android phones plugged into your computer from a browser: on the same computer, or from your own phone anywhere in the world, privately over [Tailscale](https://tailscale.com). Useful for testing your own apps on a shelf of real devices without swapping phones around.
+See and control the Android phones (and iPhones) plugged into your computer from a browser: on the same computer, or from your own phone anywhere in the world, privately over [Tailscale](https://tailscale.com). Useful for testing your own apps on a shelf of real devices without swapping phones around.
 
 It is a thin, security-focused layer on top of [ws-scrcpy-web](https://github.com/bilbospocketses/ws-scrcpy-web) (which in turn uses [scrcpy](https://github.com/Genymobile/scrcpy)):
 
@@ -58,7 +58,7 @@ For remote access you also need a free Tailscale account and the Tailscale app o
 ## Quick start (local only)
 
 ```bash
-git clone https://github.com/Reinsdyret/remote-betting.git && cd remote-betting
+git clone https://github.com/Reinsdyret/remote-control.git && cd remote-control
 ./setup.sh             # one-time install and build (can be re-run safely)
 ./start.sh --local     # start without Tailscale
 ```
@@ -130,11 +130,46 @@ Troubleshooting:
 
 - **Desktop:** click a phone in the list to open it as a tile. You can open several side by side, and S/M/L changes the size. Your keyboard goes to the active tile only: the one with the blue border and the "tastatur" badge.
 - **Mouse:** click to tap, drag to swipe. The scroll wheel or trackpad scrolls, at a speed that follows yours. Right-click is Back and middle-click is Home.
-- **Mobile:** pick a phone and it opens full screen, with Back/Home/Recents at the bottom.
+- **Mobile:** pick a phone and it opens full screen, with Back/Home/Recents at the bottom. The keyboard button in the top bar opens your phone's on-screen keyboard and types into the controlled phone (also on touch-screen tiles). On Android, letters, digits and US punctuation are sent as keys. Other characters (æøå, emoji) go through the clipboard, and the browser may ask for clipboard access the first time. Text from swipe or predictive keyboards arrives a word at a time.
 - **⋯ on a phone:** volume, power, screen off/on, screenshot, reconnect, all controls, rename.
 - **Settings (gear):** image quality presets (data saver up to the phone's native resolution), scroll speed, device names, password change, access log, and the original ws-scrcpy-web page.
 - **Recording a demo?** Settings → "Skjul sensitiv info" hides serial numbers, your username, IP addresses and Tailscale logins in the panel. The phone screens themselves are shown as they are, and the classic page is not covered. Record from http://127.0.0.1:8080 so your tailnet name isn't visible in the address bar.
-- **Demo mode** with fake devices and no phones needed: `/panel/?demo` gives 5 devices, `/panel/?demo=20` up to 60.
+- **Demo mode** with fake devices and no phones needed: `/panel/?demo` gives 5 Android devices plus three iPhones (one ready, two waiting for something on the phone), `/panel/?demo=20` up to 60 Android devices.
+- **iPhones** work the same way. See [iPhones](#iphones).
+
+## iPhones
+
+iPhones plugged in with USB show up in the same list as the Android phones and work the same way: same tiles, sizes, zoom, ⋯ menu, rename, keyboard routing and the full-screen mobile view. Where Android has a button, the iPhone gets the closest equivalent:
+
+| Android | iPhone |
+|---|---|
+| Back | swipe in from the left edge |
+| Home | home gesture (swipe up from the bottom) |
+| Recent apps | app switcher |
+| Volume up/down | volume up/down |
+| Power button | side button (lock) |
+| Screen off/on | lock / wake |
+| Screenshot | the current frame, saved as a PNG by the browser |
+
+The only thing missing is "show all controls", which is the Android app's own toolbar and has no iPhone counterpart.
+
+**What you need** (one time):
+- A USB cable to the Mac. Unlock the iPhone and tap **Trust** when it asks about this computer.
+- **Developer Mode** on the iPhone: Settings → Privacy & Security → Developer Mode, then restart the iPhone and confirm. The option only appears after the iPhone has been connected to the Mac once.
+- **Camera access** in macOS for the terminal you run `./start.sh` from (macOS asks the first time). This is how the iPhone's screen becomes visible to the Mac.
+- No Xcode, no Apple ID, no re-signing and nothing installed on the iPhone. `./setup.sh` installs what the Mac needs (to be verified: exact packages).
+
+**Typing æøå:** set the iPhone's hardware keyboard layout to Norwegian: Settings → General → Keyboard → Hardware Keyboard → Norwegian. Your key presses are sent as physical keys, so the iPhone's layout decides which character you get. Pasted or longer text goes through the iPhone's clipboard.
+
+**Recurring chores:** none. After an iPhone restart, the developer disk image is mounted again automatically (to be verified: by the bridge or by `start.sh`).
+
+**Known limits:**
+- While the screen is captured, iOS shows a clean status bar with the time 09:41. That is cosmetic.
+- The picture comes first. Touch and keys are ready about 15 seconds later (to be verified), because the iPhone resets its USB connection when capture starts. The status dot in the tile is yellow until then.
+- It uses private Apple interfaces (the same ones Xcode uses), reverse-engineered by pymobiledevice3. An iOS or macOS update can break it until those tools catch up.
+- Several iPhones at once, landscape apps and unplugging/replugging are not fully tested yet (to be verified).
+
+**Removing it:** `./uninstall.sh` removes the iPhone parts together with everything else (to be verified). On the iPhone, turn off Developer Mode (Settings → Privacy & Security → Developer Mode) and, if you want, reset trust with Settings → General → Transfer or Reset iPhone → Reset → Reset Location & Privacy.
 
 ## Security notes
 
@@ -162,6 +197,8 @@ Troubleshooting:
 - remove the machine in the Tailscale admin console
 - reset the access policy
 
+For iPhones, see [Removing it](#iphones) under iPhones.
+
 adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall --cask android-platform-tools` if you don't need it.
 
 ## Project layout
@@ -172,6 +209,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | `scripts/common.sh` | shared paths and helpers for the scripts |
 | `config.example.env` | settings template |
 | `panel/` | the panel UI (plain HTML/CSS/JS, no build step) |
+| `ios/` | the iPhone bridge (video and control over USB, 127.0.0.1 only). `ios/PROTOCOL.md` describes it |
 | `proxy/access-log-proxy.mjs` | loopback proxy: access log, alerts, endpoint blocklist, serves the panel and its device list |
 | `scripts/patch-bind.sh`, `scripts/patch-scroll.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling) |
 | `scripts/test-instance.sh` | disposable local dev instance |

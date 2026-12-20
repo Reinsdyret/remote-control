@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start fjernstyring.
-#   ./start.sh          full start: app + logg-proxy + Tailscale (kun ditt tailnet)
+#   ./start.sh          full start: app + iOS-bro + logg-proxy + Tailscale (kun ditt tailnet)
 #   ./start.sh --local  bare lokalt på Mac-en (ingen Tailscale), til oppsett og testing
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,7 +12,7 @@ LOCAL=0
 mkdir -p "$RUN" "$LOGS" "$TS_STATE"
 chmod 700 "$DIR/state"
 
-for p in app proxy tailscaled caffeinate; do
+for p in app ios-bridge proxy tailscaled caffeinate; do
   if is_running "$p"; then echo "Kjører allerede ($p). Bruk ./stop.sh først."; exit 1; fi
 done
 
@@ -72,9 +72,32 @@ echo "Starter ws-scrcpy-web på 127.0.0.1:$APP_PORT ..."
 )
 wait_http "http://127.0.0.1:$APP_PORT/api/config" 40 || fail "appen startet ikke (se data/logs/ws-scrcpy-web.log)"
 
+# ---------- iOS-bro (iPhoner over USB). Feiler den, går Android videre som før. ----------
+IOS_OK=0
+if ios_enabled; then
+  if ! ios_installed; then
+    echo "ADVARSEL: iPhone-støtte er ikke installert (kjør ./setup.sh). Fortsetter med bare Android."
+  else
+    mkdir -p "$IOS_SOCK_DIR"; chmod 700 "$IOS_SOCK_DIR"; rm -f "$IOS_SOCK"
+    echo "Starter iOS-broen (Unix-socket run/ios/bridge.sock, ingen nettverksport) ..."
+    nohup "$IOS_PY" -I "$IOS_DIR/bridge.py" --uds "$IOS_SOCK" >>"$LOGS/ios-bridge.log" 2>&1 &
+    echo $! >"$RUN/ios-bridge.pid"
+    for _ in $(seq 1 20); do
+      is_running ios-bridge || break
+      if curl -sf --max-time 2 --unix-socket "$IOS_SOCK" "http://localhost/devices" | grep -q '"list"'; then IOS_OK=1; break; fi
+      sleep 1
+    done
+    if [ $IOS_OK = 0 ]; then
+      echo "ADVARSEL: iOS-broen startet ikke (se logs/ios-bridge.log). Android virker som før."
+      stop_pid ios-bridge >/dev/null
+      pkill -f "$IOS_DIR/" 2>/dev/null || true
+    fi
+  fi
+fi
+
 # ---------- logg-proxy ----------
 echo "Starter logg-proxy på 127.0.0.1:$LOG_PORT ..."
-APP_PORT="$APP_PORT" LOG_PORT="$LOG_PORT" LOG_DIR="$LOGS" \
+APP_PORT="$APP_PORT" LOG_PORT="$LOG_PORT" IOS_SOCK="$IOS_SOCK" LOG_DIR="$LOGS" \
   EXPECTED_LOGIN="$EXPECTED_LOGIN" EXPECTED_PHONE_IP="$EXPECTED_PHONE_IP" \
   nohup "$NODE" "$DIR/proxy/access-log-proxy.mjs" >>"$LOGS/proxy-stdout.log" 2>&1 &
 echo $! >"$RUN/proxy.pid"
@@ -82,11 +105,18 @@ wait_http "http://127.0.0.1:$LOG_PORT/api/config" 10 || fail "logg-proxy startet
 
 # ---------- Sikkerhetssjekker ----------
 EXPOSED="$(exposed_ports)"
-[ -z "$EXPOSED" ] || fail "port $APP_PORT/$LOG_PORT lytter på mer enn 127.0.0.1:
+[ -z "$EXPOSED" ] || fail "port $APP_PORT/$LOG_PORT/$IOS_PORT lytter på mer enn 127.0.0.1:
 $EXPOSED"
 
 nohup caffeinate -i -s -w "$(pid_of app)" >/dev/null 2>&1 &
 echo $! >"$RUN/caffeinate.pid"
+
+if [ $IOS_OK = 1 ]; then
+  echo
+  echo "iPhone: koble til med kabel. Hva som mangler på telefonen (Stol på, Utviklermodus) vises i panelet og i ./status.sh."
+  echo "  Første gang en iPhone vises, spør macOS om Kamera-tilgang for terminalen (slik hentes iPhone-skjermen)."
+  echo "  Svar «Tillat». Kan endres i Systeminnstillinger → Personvern og sikkerhet → Kamera."
+fi
 
 if [ $LOCAL = 1 ]; then
   echo
@@ -107,6 +137,11 @@ Kjør ./start.sh --local, åpne http://127.0.0.1:$LOG_PORT/?classic=1 → Settin
 
 funnel_on() { ts serve status --json 2>/dev/null | grep -q '"AllowFunnel"'; }
 funnel_on && fail "Tailscale Funnel er på! Kjør: tailscale --socket=$TS_SOCK funnel reset"
+
+if [ -z "$EXPECTED_LOGIN" ]; then
+  echo "ADVARSEL: EXPECTED_LOGIN er tom i config.env – du får IKKE varsel om noen andre i tailnettet kobler til."
+  echo "          Sett den til din Tailscale-innlogging (vises i ./status.sh), f.eks. EXPECTED_LOGIN=deg@github"
+fi
 
 # ---------- Eksponer KUN i tailnettet ----------
 echo "Slår på tailscale serve (HTTPS, kun tailnet) ..."

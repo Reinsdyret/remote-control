@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/common.sh"
 mkdir -p "$LOGS"
 
-echo "== 0/6 Forutsetninger =="
+echo "== 0/7 Forutsetninger =="
 missing=0
 [ "$(uname -s)" = "Darwin" ] || { echo "Bare macOS støttes foreløpig."; exit 1; }
 command -v brew >/dev/null || { echo "Mangler Homebrew: https://brew.sh"; missing=1; }
@@ -17,18 +17,18 @@ if [ ! -x "$(brew --prefix)/bin/adb" ]; then
   brew install --cask android-platform-tools
 fi
 
-echo "== 1/6 Tailscale (Homebrew, kun CLI – ingen brew services) =="
+echo "== 1/7 Tailscale (Homebrew, kun CLI – ingen brew services) =="
 if ! command -v tailscaled >/dev/null && [ ! -x /opt/homebrew/opt/tailscale/bin/tailscaled ]; then
   brew install tailscale
 fi
 
-echo "== 2/6 Node $NODE_VERSION via nvm =="
+echo "== 2/7 Node $NODE_VERSION via nvm =="
 load_nvm
 nvm install "$NODE_VERSION" >/dev/null
 NODE_BIN="$(nvm which "$NODE_VERSION")"
 echo "Node: $NODE_BIN"
 
-echo "== 3/6 ws-scrcpy-web $WSW_VERSION =="
+echo "== 3/7 ws-scrcpy-web $WSW_VERSION =="
 if [ -d "$APP_DIR/.git" ]; then
   have="$(git -C "$APP_DIR" describe --tags --exact-match 2>/dev/null || echo ukjent)"
   if [ "$have" != "$WSW_VERSION" ]; then
@@ -41,11 +41,11 @@ if [ ! -d "$APP_DIR/.git" ]; then
 fi
 echo "Commit: $(git -C "$APP_DIR" rev-parse HEAD)" | tee "$DIR/logs/installed-version.txt"
 
-echo "== 4/6 Patcher: lytt kun på 127.0.0.1, naturlig scrolling =="
+echo "== 4/7 Patcher: lytt kun på 127.0.0.1, naturlig scrolling =="
 "$DIR/scripts/patch-bind.sh" "$APP_DIR"
 "$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-scroll.mjs" "$APP_DIR"
 
-echo "== 5/6 Bygg =="
+echo "== 5/7 Bygg =="
 # Fjern-terminalen (adb shell i nettleseren) krever en node-pty-"seed" som bare
 # lages av scripts/stage-seed-node-pty.mjs. Den kjører vi ALDRI, så terminalen er av.
 (
@@ -57,11 +57,50 @@ echo "== 5/6 Bygg =="
   rm -rf seed/node-pty-pkg
 )
 
-echo "== 6/6 Avhengigheter: bruk Homebrew-adb og Node $NODE_VERSION (appen ville ellers lastet ned Linux-versjoner) =="
+echo "== 6/7 Avhengigheter: bruk Homebrew-adb og Node $NODE_VERSION (appen ville ellers lastet ned Linux-versjoner) =="
 mkdir -p "$DEPS_PATH/adb" "$DEPS_PATH/node"
 ln -sfn "$(brew --prefix)/bin/adb" "$DEPS_PATH/adb/adb"
 ln -sfn "$NODE_BIN" "$DEPS_PATH/node/node"
 "$DEPS_PATH/adb/adb" version | head -1
+
+echo "== 7/7 iPhone-støtte (uv, Python-miljø i ios/.venv, opptakshjelper) =="
+if ! ios_enabled; then
+  echo "Hopper over: IOS_ENABLED=$IOS_ENABLED i config.env"
+else
+  if ! command -v uv >/dev/null; then
+    echo "Installerer uv (Homebrew)"
+    brew install uv
+  fi
+  # Eget Python 3.12-miljø bare for broen; rører ikke systemets eller din egen Python
+  if [ ! -x "$IOS_PY" ] || ! "$IOS_PY" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' 2>/dev/null; then
+    rm -rf "$IOS_DIR/.venv"
+    uv venv --quiet -p 3.12 "$IOS_DIR/.venv"
+  fi
+  # Låst med hasher (ios/requirements.txt, laget fra requirements.in): bare akkurat disse pakkene installeres
+  uv pip sync --quiet --require-hashes -p "$IOS_PY" "$IOS_DIR/requirements.txt"
+  "$IOS_PY" -I -c 'import pymobiledevice3, fastapi, uvicorn, wsproto' && echo "Python-miljø: $IOS_DIR/.venv (ok)"
+
+  # Opptakshjelperen (Swift) kompileres med Command Line Tools sin swiftc. Bygges bare når kilden er nyere.
+  shopt -s nullglob
+  SWIFT_SRC=("$IOS_DIR"/capture/*.swift)
+  shopt -u nullglob
+  if [ ${#SWIFT_SRC[@]} -eq 0 ]; then
+    echo "Ingen ios/capture/*.swift ennå – hopper over opptakshjelperen"
+  elif ! command -v swiftc >/dev/null; then
+    echo "Mangler swiftc: kjør xcode-select --install og så ./setup.sh igjen"
+  else
+    mkdir -p "$IOS_DIR/bin"
+    NEED=0
+    [ -x "$IOS_DIR/bin/ioscap" ] || NEED=1
+    for f in "${SWIFT_SRC[@]}"; do [ "$f" -nt "$IOS_DIR/bin/ioscap" ] && NEED=1; done
+    if [ $NEED = 1 ]; then
+      echo "Kompilerer ios/bin/ioscap ..."
+      swiftc -O "${SWIFT_SRC[@]}" -o "$IOS_DIR/bin/ioscap"
+    fi
+    echo "Opptakshjelper: $IOS_DIR/bin/ioscap (ok)"
+  fi
+  echo "På iPhonen trengs (én gang): «Stol på» denne Mac-en og Utviklermodus (start.sh viser hva som mangler)."
+fi
 
 echo
 echo "Ferdig. Neste steg: se README.md (første lokale kjøring: ./start.sh --local)"

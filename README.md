@@ -211,7 +211,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | `panel/` | the panel UI (plain HTML/CSS/JS, no build step) |
 | `ios/` | the iPhone bridge (video and control over USB, 127.0.0.1 only). `ios/PROTOCOL.md` describes it |
 | `proxy/access-log-proxy.mjs` | loopback proxy: access log, alerts, endpoint blocklist, serves the panel and its device list |
-| `scripts/patch-bind.sh`, `scripts/patch-scroll.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling) |
+| `scripts/patch-bind.sh`, `scripts/patch-scroll.mjs`, `scripts/patch-latency.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling; draw newest frame + no Nagle toward scrcpy) |
 | `scripts/test-instance.sh` | disposable local dev instance |
 | `policy/tailscale-policy.hujson` | Tailscale access rules template |
 | `docs/screenshots/` | README screenshots (demo mode) |

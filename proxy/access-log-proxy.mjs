@@ -457,6 +457,9 @@ server.on('upgrade', (req, socket, head) => {
         if (head && head.length) up.write(head);
         socket.pipe(up).pipe(socket);
     });
+    // Små styringsmeldinger og halen av hver videoramme skal ut med en gang (ingen Nagle), som for iOS.
+    up.setNoDelay(true);
+    socket.setNoDelay(true);
     let ended = false;
     const end = (why) => {
         if (ended) return;

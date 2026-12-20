@@ -41,9 +41,10 @@ if [ ! -d "$APP_DIR/.git" ]; then
 fi
 echo "Commit: $(git -C "$APP_DIR" rev-parse HEAD)" | tee "$DIR/logs/installed-version.txt"
 
-echo "== 4/7 Patcher: lytt kun på 127.0.0.1, naturlig scrolling =="
+echo "== 4/7 Patcher: lytt kun på 127.0.0.1, naturlig scrolling, lavere forsinkelse =="
 "$DIR/scripts/patch-bind.sh" "$APP_DIR"
 "$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-scroll.mjs" "$APP_DIR"
+"$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-latency.mjs" "$APP_DIR"
 
 echo "== 5/7 Bygg =="
 # Fjern-terminalen (adb shell i nettleseren) krever en node-pty-"seed" som bare

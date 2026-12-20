@@ -233,7 +233,7 @@
     // (4096 = mobilens egen oppløsning). fps/bitrate er tak – mobilen sender bare nye bilder ved endring.
     const QUALITY = {
         spar: { name: 'Spar data', pc: { fps: 30, bitrate: 3e6, scale: 0.8, min: 720, cap: 1280 }, mob: { fps: 24, bitrate: 1.5e6, scale: 0.7, min: 640, cap: 1080 } },
-        auto: { name: 'Normal', pc: { fps: 60, bitrate: 8e6, scale: 1, min: 1080, cap: 1600 }, mob: { fps: 30, bitrate: 4e6, scale: 1, min: 720, cap: 1600 } },
+        auto: { name: 'Normal', pc: { fps: 60, bitrate: 8e6, scale: 1, min: 1080, cap: 1600 }, mob: { fps: 30, bitrate: 4e6, scale: 1, min: 720, cap: 1280 } },
         hoy: { name: 'Høy', pc: { fps: 60, bitrate: 16e6, scale: 1.5, min: 1440, cap: 2400 }, mob: { fps: 60, bitrate: 8e6, scale: 1.25, min: 1080, cap: 2000 } },
         maks: { name: 'Maks', pc: { fps: 120, bitrate: 32e6, scale: 99, min: 4096, cap: 4096 }, mob: { fps: 60, bitrate: 16e6, scale: 99, min: 4096, cap: 4096 } },
     };
@@ -268,6 +268,7 @@
         e.timer = setTimeout(() => {
             if ((e.status === 'connecting' || e.status === 'waiting') && state.open.has(e.udid)) {
                 stopHandle(e);
+                if (!ios && e.cbrFallback && e.cbrFallback()) return;
                 setStatus(e, 'error', ios ? 'Fikk ikke bilde innen 15 sekunder. Er iPhonen låst, eller er den opptatt?'
                     : 'Fikk ikke bilde innen 15 sekunder. Er skjermen låst, eller er mobilen opptatt?');
             }
@@ -276,6 +277,18 @@
         e.stream.replaceWith(container);
         e.stream = container;
         if (ios) return startIosStream(e, container);
+        // Android: konstant bitrate (bitrate-mode=2) holder bildet etter en skjermendring lite (målt 2–5x mindre på
+        // MediaTek), som gir mindre forsinkelse over Tailscale. Ikke alle kodere støtter det: feiler strømmen før
+        // første bilde, prøves den én gang uten, og telefonen huskes.
+        const serial = serialOf(state.devices.get(e.udid));
+        const useCbr = !store.get('nocbr', []).includes(serial);
+        const cbrFallback = () => {
+            if (!useCbr || e.status === 'live' || !state.open.has(e.udid)) return false;
+            store.set('nocbr', [...store.get('nocbr', []), serial].slice(-50));
+            startStream(e);
+            return true;
+        };
+        e.cbrFallback = cbrFallback;
         try {
             e.handle = window.WsScrcpy.startStream(container, e.udid, {
                 // Biblioteket antar ws:// og port 80 hvis vi ikke sier noe, som feiler bak HTTPS (Tailscale)
@@ -287,6 +300,7 @@
                 maxSize: computeMaxSize(e),
                 bitrate: profile().bitrate,
                 maxFps: profile().fps,
+                codecOptions: useCbr ? 'i-frame-interval:int=2,bitrate-mode:int=2' : undefined,
                 audio: false,
                 deviceKind: state.devices.get(e.udid)?.deviceKind || 'phone',
                 onConnect: (info) => {
@@ -304,6 +318,7 @@
                 onDisconnect: () => { if (state.open.has(e.udid)) setStatus(e, 'stopped'); },
                 onError: (err) => {
                     if (!state.open.has(e.udid)) return;
+                    if (isOnline(e.udid) && cbrFallback()) return;
                     setStatus(e, isOnline(e.udid) ? 'error' : 'offline', err && err.message);
                 },
             });

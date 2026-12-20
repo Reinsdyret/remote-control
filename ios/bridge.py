@@ -367,6 +367,32 @@ def make_app(mock: bool) -> FastAPI:
     return app
 
 
+class LocalOnly:
+    """ASGI guard: the bridge is only for the proxy. Browsers always send Origin on WebSockets (and on
+    cross-site fetches); the proxy never forwards it. A Host other than loopback means DNS rebinding.
+    Either way: refuse, before any route runs."""
+    ALLOWED_HOSTS = {"127.0.0.1", "localhost", "ios-bridge"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            host = headers.get("host", "").rsplit(":", 1)[0].strip("[]").lower() if headers.get("host") else ""
+            if "origin" in headers or (host and host not in self.ALLOWED_HOSTS):
+                log.warning("refused %s %s (host=%r origin=%r)", scope["type"], scope.get("path"),
+                            headers.get("host"), headers.get("origin"))
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 4403})
+                else:
+                    await send({"type": "http.response.start", "status": 403,
+                                "headers": [(b"content-type", b"text/plain")]})
+                    await send({"type": "http.response.body", "body": b"forbidden\n"})
+                return
+        await self.app(scope, receive, send)
+
+
 class _Server(uvicorn.Server):
     def handle_exit(self, sig, frame):
         # Backstop: whatever hangs (a stuck WebSocket, a library thread), exit within a few seconds.
@@ -380,12 +406,22 @@ class _Server(uvicorn.Server):
 def main():
     ap = argparse.ArgumentParser(description="iOS bridge (127.0.0.1 only)")
     ap.add_argument("--mock", action="store_true", help="fake iPhones, no hardware")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("IOS_PORT", "8010")))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("IOS_PORT", "8010")),
+                    help="TCP port on 127.0.0.1 (development/mock only; start.sh uses --uds)")
+    ap.add_argument("--uds", help="listen on this Unix socket instead of TCP (its folder must be 0700)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("pymobiledevice3").setLevel(logging.WARNING)
-    cfg = uvicorn.Config(make_app(a.mock), host="127.0.0.1", port=a.port, ws="wsproto", log_level="warning",
-                         access_log=False, timeout_graceful_shutdown=2, lifespan="on")
+    listen = {"host": "127.0.0.1", "port": a.port}
+    if a.uds:
+        d = os.path.dirname(os.path.abspath(a.uds))
+        if os.stat(d).st_mode & 0o077:
+            raise SystemExit(f"iOS-broen: mappen {d} må ha rettigheter 0700")
+        if os.path.exists(a.uds):
+            os.unlink(a.uds)
+        listen = {"uds": a.uds}
+    cfg = uvicorn.Config(LocalOnly(make_app(a.mock)), ws="wsproto", log_level="warning", access_log=False,
+                         timeout_graceful_shutdown=2, lifespan="on", ws_max_size=64 * 1024, **listen)
     _Server(cfg).run()
 
 

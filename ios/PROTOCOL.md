@@ -5,7 +5,7 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
 ## Processes
 
 - **The bridge:** `ios/bridge.py`, one process for all iPhones, run with `ios/.venv/bin/python`.
-  - It listens on **127.0.0.1:$IOS_PORT** (default 8010) only.
+  - It listens on a **Unix socket `run/ios/bridge.sock`** in a 0700 folder (`start.sh` passes `--uds`); no network port. `--port` (127.0.0.1) exists for development and `--mock` only. Every request carrying an `Origin` header, or a Host other than localhost/127.0.0.1, is refused (DNS-rebinding / cross-site guard). WebSocket messages are capped at 64 KiB.
   - `start.sh` starts it, `stop.sh` stops it, and `status.sh` shows it.
   - `--mock` runs it with no hardware: two fake iPhones (one ready, one "locked"; see `ios/mock.py`), looped fixture video, and control actions logged to stdout.
 - **The capture helper:** `ios/bin/ioscap`, compiled by `setup.sh` from `ios/capture/*.swift` with CLT `swiftc`. The video
@@ -20,7 +20,7 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
 - **No other listeners.** The pymobiledevice3 userspace tunnels run in the bridge's per-device child processes (pipes only) and
   open no ports.
 
-## Bridge HTTP API (127.0.0.1 only, reached only through the proxy)
+## Bridge HTTP API (Unix socket, reached only through the proxy)
 
 `GET /devices` → `{"list": [Device, ...]}`
 

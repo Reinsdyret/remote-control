@@ -29,7 +29,7 @@ if ! ios_enabled; then
 elif ! is_running ios-bridge; then
   echo "  iOS-broen kjører ikke"
 else
-  IOS_JSON="$(curl -s --max-time 3 "http://127.0.0.1:$IOS_PORT/devices" || true)"
+  IOS_JSON="$(curl -s --max-time 3 --unix-socket "$IOS_SOCK" "http://localhost/devices" || true)"
   if [ -z "$IOS_JSON" ]; then
     echo "  iOS-broen svarer ikke (se logs/ios-bridge.log)"
   else

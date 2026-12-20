@@ -16,6 +16,10 @@ export DEPS_PATH="$DIR/data/dependencies"
 TS_STATE="$DIR/state/tailscale"
 TS_SOCK="$DIR/state/tailscaled.sock"
 RUN="$DIR/run"
+# iOS-broen lytter på en Unix-socket i en privat mappe (0700), ikke på en TCP-port:
+# da kan verken nettsider i nettleseren (DNS-rebinding) eller andre brukere på Mac-en nå den.
+IOS_SOCK_DIR="$RUN/ios"
+IOS_SOCK="$IOS_SOCK_DIR/bridge.sock"
 LOGS="$DIR/logs"
 BREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
 TAILSCALE="$BREW_PREFIX/bin/tailscale"

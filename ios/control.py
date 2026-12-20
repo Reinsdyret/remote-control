@@ -92,6 +92,7 @@ EDGE_BOTTOM_Y = 0.985     # a touch starting below this is a bottom-edge (Home) 
 EDGE_LEFT_X = 0.012       # a touch starting left of this is a left-edge (Back) gesture
 KEY_GAP_S = 0.008         # gap between synthetic down/up (Cmd+V, typed text)
 STALE_S = 1.5             # after an outage, queued input older than this is dropped
+MAX_QUEUE = 256           # backlog cap: beyond this, new input is dropped (releases are always kept)
 MAX_TEXT = 20000
 
 
@@ -153,6 +154,11 @@ class Session:
             if t == "scroll":
                 last["dx"] += m["dx"]
                 last["dy"] += m["dy"]
+                return
+        if len(self.q) >= MAX_QUEUE:
+            # Never let a flood keep typing/tapping for minutes. Releases still go through so nothing stays held.
+            release = (t == "key" and not m["down"]) or (t == "touch" and m["phase"] == "up")
+            if not release:
                 return
         self.q.append(m)
         self.wake.set()

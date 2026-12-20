@@ -10,6 +10,7 @@ fi
 
 stop_pid proxy
 stop_pid ios-bridge
+rm -f "$IOS_SOCK"
 # Rester fra ios/ (HID-hjelpere, opptakshjelperen ioscap) – avslutter seg selv når broen er borte, men sjekk likevel
 if [ -n "$(ios_procs)" ]; then
   pkill -f "$IOS_DIR/" 2>/dev/null || true

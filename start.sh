@@ -78,15 +78,13 @@ if ios_enabled; then
   if ! ios_installed; then
     echo "ADVARSEL: iPhone-støtte er ikke installert (kjør ./setup.sh). Fortsetter med bare Android."
   else
-    if lsof -nP -iTCP:"$IOS_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-      echo "ADVARSEL: port $IOS_PORT er allerede i bruk (endre IOS_PORT i config.env)."
-    fi
-    echo "Starter iOS-broen på 127.0.0.1:$IOS_PORT ..."
-    IOS_PORT="$IOS_PORT" nohup "$IOS_PY" -I "$IOS_DIR/bridge.py" --port "$IOS_PORT" >>"$LOGS/ios-bridge.log" 2>&1 &
+    mkdir -p "$IOS_SOCK_DIR"; chmod 700 "$IOS_SOCK_DIR"; rm -f "$IOS_SOCK"
+    echo "Starter iOS-broen (Unix-socket run/ios/bridge.sock, ingen nettverksport) ..."
+    nohup "$IOS_PY" -I "$IOS_DIR/bridge.py" --uds "$IOS_SOCK" >>"$LOGS/ios-bridge.log" 2>&1 &
     echo $! >"$RUN/ios-bridge.pid"
     for _ in $(seq 1 20); do
-      is_running ios-bridge || break   # f.eks. porten er opptatt
-      if curl -sf --max-time 2 "http://127.0.0.1:$IOS_PORT/devices" | grep -q '"list"'; then IOS_OK=1; break; fi
+      is_running ios-bridge || break
+      if curl -sf --max-time 2 --unix-socket "$IOS_SOCK" "http://localhost/devices" | grep -q '"list"'; then IOS_OK=1; break; fi
       sleep 1
     done
     if [ $IOS_OK = 0 ]; then
@@ -99,7 +97,7 @@ fi
 
 # ---------- logg-proxy ----------
 echo "Starter logg-proxy på 127.0.0.1:$LOG_PORT ..."
-APP_PORT="$APP_PORT" LOG_PORT="$LOG_PORT" IOS_PORT="$IOS_PORT" LOG_DIR="$LOGS" \
+APP_PORT="$APP_PORT" LOG_PORT="$LOG_PORT" IOS_SOCK="$IOS_SOCK" LOG_DIR="$LOGS" \
   EXPECTED_LOGIN="$EXPECTED_LOGIN" EXPECTED_PHONE_IP="$EXPECTED_PHONE_IP" \
   nohup "$NODE" "$DIR/proxy/access-log-proxy.mjs" >>"$LOGS/proxy-stdout.log" 2>&1 &
 echo $! >"$RUN/proxy.pid"
@@ -139,6 +137,11 @@ Kjør ./start.sh --local, åpne http://127.0.0.1:$LOG_PORT/?classic=1 → Settin
 
 funnel_on() { ts serve status --json 2>/dev/null | grep -q '"AllowFunnel"'; }
 funnel_on && fail "Tailscale Funnel er på! Kjør: tailscale --socket=$TS_SOCK funnel reset"
+
+if [ -z "$EXPECTED_LOGIN" ]; then
+  echo "ADVARSEL: EXPECTED_LOGIN er tom i config.env – du får IKKE varsel om noen andre i tailnettet kobler til."
+  echo "          Sett den til din Tailscale-innlogging (vises i ./status.sh), f.eks. EXPECTED_LOGIN=deg@github"
+fi
 
 # ---------- Eksponer KUN i tailnettet ----------
 echo "Slår på tailscale serve (HTTPS, kun tailnet) ..."

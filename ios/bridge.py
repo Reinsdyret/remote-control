@@ -394,6 +394,11 @@ class LocalOnly:
 
 
 class _Server(uvicorn.Server):
+    async def startup(self, sockets=None):
+        await super().startup(sockets)
+        if self.config.uds:  # uvicorn chmods the socket to 0666; the 0700 folder already guards it, tighten anyway
+            os.chmod(self.config.uds, 0o600)
+
     def handle_exit(self, sig, frame):
         # Backstop: whatever hangs (a stuck WebSocket, a library thread), exit within a few seconds.
         if not self.should_exit:
@@ -415,8 +420,9 @@ def main():
     listen = {"host": "127.0.0.1", "port": a.port}
     if a.uds:
         d = os.path.dirname(os.path.abspath(a.uds))
-        if os.stat(d).st_mode & 0o077:
-            raise SystemExit(f"iOS-broen: mappen {d} må ha rettigheter 0700")
+        st = os.stat(d)
+        if st.st_mode & 0o077 or st.st_uid != os.getuid():
+            raise SystemExit(f"iOS-broen: mappen {d} må eies av deg og ha rettigheter 0700")
         if os.path.exists(a.uds):
             os.unlink(a.uds)
         listen = {"uds": a.uds}

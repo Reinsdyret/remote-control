@@ -157,7 +157,7 @@ class Session:
                 return
         if len(self.q) >= MAX_QUEUE:
             # Never let a flood keep typing/tapping for minutes. Releases still go through so nothing stays held.
-            release = (t == "key" and not m["down"]) or (t == "touch" and m["phase"] == "up")
+            release = (t == "key" and not m["down"]) or (t == "touch" and m["phase"] == "up") or t == "_lift"
             if not release:
                 return
         self.q.append(m)

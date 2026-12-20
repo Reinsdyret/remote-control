@@ -228,6 +228,7 @@ function isSignedIn(req) {
                 });
             },
         );
+        r.setTimeout(5000, () => { r.destroy(); resolve(false); }); // appen henger = regnes som utlogget
         r.on('error', () => resolve(false));
         r.end();
     });

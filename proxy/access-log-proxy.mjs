@@ -169,14 +169,17 @@ async function listDevices() {
     return devCache.pending;
 }
 
-// ---- iPhones: enhetsliste fra iOS-broen (ios/bridge.py på 127.0.0.1:IOS_PORT) ----
+// ---- iPhones: enhetsliste fra iOS-broen (ios/bridge.py) ----
+// Broen lytter på Unix-socketen IOS_SOCK (start.sh). IOS_PORT (127.0.0.1) brukes bare til utvikling/mock.
 // Broen nede = ingen iPhoner i lista; Android virker som før.
+const IOS_SOCK = process.env.IOS_SOCK || '';
 const IOS_PORT = Number(process.env.IOS_PORT || 8010);
 const IOS_STATES = new Set(['device', 'unpaired', 'locked', 'no-devmode', 'no-ddi', 'starting', 'error']);
 
 function listIosDevices() {
     return new Promise((resolve) => {
-        const r = http.get({ host: HOST, port: IOS_PORT, path: '/devices', timeout: 1500 }, (up) => {
+        const where = IOS_SOCK ? { socketPath: IOS_SOCK } : { host: HOST, port: IOS_PORT };
+        const r = http.get({ ...where, path: '/devices', headers: { host: 'localhost' }, timeout: 1500 }, (up) => {
             let s = '';
             up.on('data', (c) => { s += c; });
             up.on('end', () => {
@@ -329,6 +332,7 @@ const server = http.createServer((req, res) => {
             }
             res.writeHead(up.statusCode || 502, up.headers);
             up.pipe(res);
+            if (req.method === 'POST' && (req.url || '').split('?')[0] === '/api/auth/logout') up.on('end', recheckIosSessions);
             if (!STATIC.test((req.url || '').split('?')[0])) log(base(req, { status: up.statusCode }));
         },
     );
@@ -340,75 +344,43 @@ const server = http.createServer((req, res) => {
     req.pipe(upstream);
 });
 
-// ---- iOS control ----
-// WS /ios/control?udid= -> iOS-broen 127.0.0.1:IOS_PORT/control?udid= (tastatur, berøring, knapper).
-// Krever innlogging FØR oppgraderingen. Logges som Android-strømmene: ws-start / ws-slutt.
-const IOS_CONTROL_PORT = Number(process.env.IOS_PORT || 8010);
-async function handleIosControlUpgrade(req, socket, head) {
-    const udid = new URL(req.url || '/', 'http://x').searchParams.get('udid') || '';
-    const tag = { ws: true, action: 'control', platform: 'ios' };
-    socket.on('error', () => {}); // klienten kan forsvinne mens vi sjekker innlogging
-    if (!UDID_OK.test(udid)) {
-        log(base(req, { ...tag, status: 400 }));
-        socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
-        return;
-    }
-    if (!(await isSignedIn(req))) {
-        log(base(req, { ...tag, status: 401 }));
-        socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        return;
-    }
-    if (socket.destroyed) return;
-    const started = Date.now();
-    const entry = base(req, { ...tag, udid, event: 'ws-start' });
-    let connected = false;
-    let ended = false;
-    const up = net.connect(IOS_CONTROL_PORT, HOST, () => {
-        connected = true;
-        log(entry);
-        // Bare det WebSocket trenger; cookies o.l. sendes ikke videre til broen.
-        const keep = /^(upgrade|connection|sec-websocket-(key|version|extensions|protocol))$/i;
-        let raw = `GET /control?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: ${HOST}:${IOS_CONTROL_PORT}\r\n`;
-        for (let i = 0; i < req.rawHeaders.length; i += 2) if (keep.test(req.rawHeaders[i])) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
-        up.write(`${raw}\r\n`);
-        if (head && head.length) up.write(head);
-        socket.pipe(up).pipe(socket);
-    });
-    up.setNoDelay(true);
-    socket.setNoDelay(true);
-    const end = (why) => {
-        if (ended) return;
-        ended = true;
-        if (connected) {
-            accessLog.write(
-                `${JSON.stringify({ ...entry, time: new Date().toISOString(), event: 'ws-slutt', seconds: Math.round((Date.now() - started) / 1000), why })}\n`,
-            );
-            socket.destroy();
-        } else {
-            log(base(req, { ...tag, status: 502, error: why }));
-            socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-        }
-        up.destroy();
-    };
-    up.on('error', (e) => end(e.code || 'upstream-error'));
-    socket.on('error', (e) => end(e.code || 'client-error'));
-    up.on('close', () => end('lukket'));
-    socket.on('close', () => end('lukket'));
-}
-// ---- /iOS control ----
+// ---- iOS video + control ----
+// WS /ios/video?udid=   -> iOS-broen /video   (H.264-skjermbilde, se ios/PROTOCOL.md), logges som action 'stream'
+// WS /ios/control?udid= -> iOS-broen /control (tastatur, berøring, knapper),          logges som action 'control'
+// - Origin må være denne siden selv (vern mot at en fremmed nettside åpner forbindelsen med dine cookies).
+// - Krever innlogging FØR oppgraderingen, og sjekker økten på nytt hvert IOS_RECHECK_MS og ved utlogging,
+//   så åpne iPhone-forbindelser lukkes når økten er borte (som Android-strømmene i appen).
+// - Broen nås via Unix-socket (IOS_SOCK, mappe 0700), aldri via en nettverksport. Cookies sendes ikke videre.
+const IOS_RECHECK_MS = 20_000;
+const iosLive = new Set(); // { req, end }
 
-// ---- iOS video ----
-// WS /ios/video?udid= -> iOS-broen 127.0.0.1:IOS_PORT/video?udid= (H.264-skjermbilde, se ios/PROTOCOL.md).
-// Krever innlogging FØR oppgraderingen. Logges som Android-strømmene (action 'stream' -> stream-start/stream-end
-// i /panel/api/access). Broen nede = 502, logget.
-const IOS_VIDEO_PORT = Number(process.env.IOS_PORT || 8010);
-async function handleIosVideoUpgrade(req, socket, head) {
+function iosConnect(onConnect) {
+    return IOS_SOCK ? net.connect({ path: IOS_SOCK }, onConnect) : net.connect(IOS_PORT, HOST, onConnect);
+}
+
+function sameOrigin(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true; // ikke en nettleser (nettlesere sender alltid Origin på WebSocket); innlogging kreves uansett
+    const host = req.headers.host || '';
+    return origin === `https://${host}` || origin === `http://${host}`;
+}
+
+function recheckIosSessions() {
+    for (const s of iosLive) isSignedIn(s.req).then((ok) => { if (!ok) s.end('utlogget'); });
+}
+
+async function handleIosUpgrade(req, socket, head, kind) {
     const udid = new URL(req.url || '/', 'http://x').searchParams.get('udid') || '';
-    const tag = { ws: true, action: 'stream', platform: 'ios' };
+    const tag = { ws: true, action: kind === 'video' ? 'stream' : 'control', platform: 'ios' };
     socket.on('error', () => {}); // klienten kan forsvinne mens vi sjekker innlogging
     if (!UDID_OK.test(udid)) {
         log(base(req, { ...tag, status: 400 }));
         socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        return;
+    }
+    if (!sameOrigin(req)) {
+        log(base(req, { ...tag, udid, status: 403, blocked: true, error: 'fremmed origin' }));
+        socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
         return;
     }
     if (!(await isSignedIn(req))) {
@@ -421,22 +393,30 @@ async function handleIosVideoUpgrade(req, socket, head) {
     const entry = base(req, { ...tag, udid, event: 'ws-start' });
     let connected = false;
     let ended = false;
-    const up = net.connect(IOS_VIDEO_PORT, HOST, () => {
+    let timer = null;
+    const live = { req, end: null };
+    const up = iosConnect(() => {
         connected = true;
         log(entry);
-        // Bare det WebSocket trenger. Cookies sendes ikke til broen, og ingen permessage-deflate (H.264 komprimeres ikke).
-        const keep = /^(upgrade|connection|sec-websocket-(key|version|protocol))$/i;
-        let raw = `GET /video?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: ${HOST}:${IOS_VIDEO_PORT}\r\n`;
+        // Bare det WebSocket trenger. Ingen cookies/Origin til broen; video uten permessage-deflate (H.264 komprimeres ikke).
+        const keep = kind === 'video'
+            ? /^(upgrade|connection|sec-websocket-(key|version|protocol))$/i
+            : /^(upgrade|connection|sec-websocket-(key|version|extensions|protocol))$/i;
+        let raw = `GET /${kind}?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: localhost\r\n`;
         for (let i = 0; i < req.rawHeaders.length; i += 2) if (keep.test(req.rawHeaders[i])) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
         up.write(`${raw}\r\n`);
         if (head && head.length) up.write(head);
         socket.pipe(up).pipe(socket);
+        iosLive.add(live);
+        timer = setInterval(() => isSignedIn(req).then((ok) => { if (!ok) end('utlogget'); }), IOS_RECHECK_MS);
     });
-    up.setNoDelay(true);
+    up.setNoDelay?.(true);
     socket.setNoDelay(true);
     const end = (why) => {
         if (ended) return;
         ended = true;
+        clearInterval(timer);
+        iosLive.delete(live);
         if (connected) {
             accessLog.write(
                 `${JSON.stringify({ ...entry, time: new Date().toISOString(), event: 'ws-slutt', seconds: Math.round((Date.now() - started) / 1000), why })}\n`,
@@ -448,17 +428,19 @@ async function handleIosVideoUpgrade(req, socket, head) {
         }
         up.destroy();
     };
+    live.end = end;
     up.on('error', (e) => end(e.code || 'upstream-error'));
     socket.on('error', (e) => end(e.code || 'client-error'));
     up.on('close', () => end('lukket'));
     socket.on('close', () => end('lukket'));
 }
-// ---- /iOS video ----
+// ---- /iOS video + control ----
 
 // WebSocket (skjermbilde og styring går her)
 server.on('upgrade', (req, socket, head) => {
-    if ((req.url || '').split('?')[0] === '/ios/control') return void handleIosControlUpgrade(req, socket, head);
-    if ((req.url || '').split('?')[0] === '/ios/video') return void handleIosVideoUpgrade(req, socket, head);
+    const wsPath = (req.url || '').split('?')[0];
+    if (wsPath === '/ios/control') return void handleIosUpgrade(req, socket, head, 'control');
+    if (wsPath === '/ios/video') return void handleIosUpgrade(req, socket, head, 'video');
     if (blocked(req)) {
         log(base(req, { ws: true, status: 403, blocked: true }));
         socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');

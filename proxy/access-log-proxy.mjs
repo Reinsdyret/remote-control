@@ -59,7 +59,7 @@ function checkUnusual(entry) {
     const now = Date.now();
     if ((lastNotified.get(key) || 0) + 60_000 < now) {
         lastNotified.set(key, now);
-        execFile('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "remote-betting" sound name "Basso"`], () => {});
+        execFile('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "remote-control" sound name "Basso"`], () => {});
     }
 }
 

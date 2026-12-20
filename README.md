@@ -1,4 +1,4 @@
-# remote-betting
+# remote-control
 
 See and control the Android phones (and iPhones) plugged into your computer from a browser: on the same computer, or from your own phone anywhere in the world, privately over [Tailscale](https://tailscale.com). Useful for testing your own apps on a shelf of real devices without swapping phones around.
 
@@ -58,7 +58,7 @@ For remote access you also need a free Tailscale account and the Tailscale app o
 ## Quick start (local only)
 
 ```bash
-git clone https://github.com/Reinsdyret/remote-betting.git && cd remote-betting
+git clone https://github.com/Reinsdyret/remote-control.git && cd remote-control
 ./setup.sh             # one-time install and build (can be re-run safely)
 ./start.sh --local     # start without Tailscale
 ```

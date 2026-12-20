@@ -1,4 +1,4 @@
-# iOS bridge, installed by ./setup.sh into ios/.venv (uv). Pinned; update deliberately.
+# Direct dependencies of the iOS bridge (pinned). Lock: uv pip compile --generate-hashes -p 3.12 ios/requirements.in -o ios/requirements.txt
 pymobiledevice3==11.78.1   # usbmux/lockdown, userspace iOS 17+ tunnel (no root), DDI mount, CoreDevice HID
 fastapi==0.168.3           # bridge HTTP + WebSocket routes (127.0.0.1 only)
 uvicorn==0.58.0

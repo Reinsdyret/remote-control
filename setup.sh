@@ -76,7 +76,8 @@ else
     rm -rf "$IOS_DIR/.venv"
     uv venv --quiet -p 3.12 "$IOS_DIR/.venv"
   fi
-  uv pip install --quiet -p "$IOS_PY" -r "$IOS_DIR/requirements.txt"
+  # Låst med hasher (ios/requirements.txt, laget fra requirements.in): bare akkurat disse pakkene installeres
+  uv pip sync --quiet --require-hashes -p "$IOS_PY" "$IOS_DIR/requirements.txt"
   "$IOS_PY" -I -c 'import pymobiledevice3, fastapi, uvicorn, wsproto' && echo "Python-miljø: $IOS_DIR/.venv (ok)"
 
   # Opptakshjelperen (Swift) kompileres med Command Line Tools sin swiftc. Bygges bare når kilden er nyere.

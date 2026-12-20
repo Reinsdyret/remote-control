@@ -134,7 +134,9 @@ func allowScreenCaptureDevices() {
 
 func iosDevices() -> [AVCaptureDevice] {
     AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .muxed, position: .unspecified).devices
-        .filter { $0.modelID == "iOS Device" || $0.localizedName.lowercased().contains("iphone") || $0.localizedName.lowercased().contains("ipad") }
+        // Only the muxed screen-capture device (modelID "iOS Device", VERIFIED on iPhone 14 / iOS 26.3.1).
+        // Never match by name: a camera (e.g. Continuity Camera "Someone's iPhone") must not be picked.
+        .filter { $0.modelID == "iOS Device" }
 }
 
 func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }

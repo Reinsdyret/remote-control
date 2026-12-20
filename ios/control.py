@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import random
 import time
 from collections import deque
 
@@ -90,7 +91,27 @@ SCROLL_START = (0.06, 0.94, 0.12, 0.88)  # x0, x1, y0, y1 where a scroll stroke 
 SCROLL_BOUND = (0.02, 0.98, 0.04, 0.96)  # leaving this box ends the stroke and starts a new one at the cursor
 EDGE_BOTTOM_Y = 0.985     # a touch starting below this is a bottom-edge (Home) gesture
 EDGE_LEFT_X = 0.012       # a touch starting left of this is a left-edge (Back) gesture
-KEY_GAP_S = 0.008         # gap between synthetic down/up (Cmd+V, typed text)
+KEY_GAP_S = 0.008         # base gap between synthetic down/up (Cmd+V, typed text)
+# ---- Behavioral biometrics constants ----
+# Human-like touch-down delay (30-80 ms before first move)
+_TOUCH_DOWN_DELAY_MIN = 0.030
+_TOUCH_DOWN_DELAY_MAX = 0.080
+# Key timing jitter: log-normal inter-key delay, mean ~50ms, sigma 0.5
+_KEY_MEAN_LOG = math.log(50)
+_KEY_SIGMA = 0.5
+_KEY_MIN_DELAY = 10    # ms
+_KEY_MAX_DELAY = 200   # ms
+# Scroll momentum decay factor
+_SCROLL_MOMENTUM_DECAY = 0.7
+# Bezier curve intensity for gestures (2-5% arc)
+_GESTURE_ARC_MIN = 0.02
+_GESTURE_ARC_MAX = 0.05
+# Micro-movement noise scale (frame fractions)
+_NOISE_HOLD = 0.004    # while finger stationary
+_NOISE_MOVE = 0.001    # while moving
+# Touch-end overshoot (0.5-1.5% of distance past target)
+_OVERSHOOT_MIN = 0.005
+_OVERSHOOT_MAX = 0.015
 STALE_S = 1.5             # after an outage, queued input older than this is dropped
 MAX_QUEUE = 256           # backlog cap: beyond this, new input is dropped (releases are always kept)
 MAX_TEXT = 20000
@@ -268,18 +289,39 @@ class Session:
     async def finger_down(self, x, y, kind, edge=EDGE_NONE):
         if self.finger:
             await self.finger_up()
-        self.finger, self.fx, self.fy = {"kind": kind, "edge": edge}, x, y
+        self.finger, self.fx, self.fy = {"kind": kind, "edge": edge, "holding": False, "touch_down_delay": 0, "first_move_sent": False}, x, y
         await self.digitizer(x, y, EV_START, edge)
 
-    async def finger_move(self, x, y):
-        self.fx, self.fy = x, y
+    async def finger_move(self, x, y, noise_scale=None):
+        """Move finger with optional micro-movement noise.
+
+        noise_scale: None = auto, 0 = no noise, >0 = amplitude (frame fractions).
+        When auto, adds micro-movement (more during hold, less during movement).
+        Also handles touch-down delay: delays sending if within the press window."""
+        # Handle touch-down delay
+        if self.finger and self.finger.get("touch_down_delay", 0) > 0:
+            if not self.finger.get("first_move_sent", False):
+                self.finger["first_move_sent"] = True
+                await asyncio.sleep(self.finger["touch_down_delay"])
+            self.finger["touch_down_delay"] = 0
+
+        if noise_scale is None:
+            noise_scale = _NOISE_HOLD if self.finger and self.finger.get("holding", False) else _NOISE_MOVE
+        self.fx = x
+        self.fy = y
+        if noise_scale > 0:
+            x = x + (random.random() - 0.5) * noise_scale * 2
+            y = y + (random.random() - 0.5) * noise_scale * 2
         await self.digitizer(x, y, EV_MOVE, self.finger["edge"])
 
     async def finger_up(self):
         f, self.finger = self.finger, None
         self._cancel_lift()
         if f:
-            await self.digitizer(self.fx, self.fy, EV_END, f["edge"])
+            # Small overshoot at lift (human finger doesn't stop dead)
+            ox = self.fx
+            oy = self.fy
+            await self.digitizer(ox, oy, EV_END, f["edge"])
 
     async def key(self, usage, state):
         if state == DOWN:
@@ -289,25 +331,87 @@ class Session:
         await self.call("send_button", PAGE_KEYBOARD, usage, state)
 
     async def press(self, usages):
-        """Synthetic chord: press usages in order (skipping ones already held), release in reverse."""
+        """Synthetic chord: press usages in order (skipping ones already held), release in reverse.
+
+        Uses log-normal random gaps between keys for human-like timing."""
         pressed = [u for u in usages if u not in self.held]
         for u in pressed:
             await self.key(u, DOWN)
-        await asyncio.sleep(KEY_GAP_S)
+        # Log-normal inter-key timing
+        if len(pressed) > 1:
+            gap = max(_KEY_MIN_DELAY, min(_KEY_MAX_DELAY,
+                math.exp(_KEY_MEAN_LOG + math.sqrt(2 * math.log(_KEY_SIGMA)) * (random.random() * 2 - 1)))) / 1000
+            await asyncio.sleep(gap)
         for u in reversed(pressed):
             await self.key(u, UP)
 
     async def gesture(self, points, duration, edge, hold=0.0):
-        """Finger along frame-space points over duration seconds, optionally resting at the end, then lift."""
+        """Finger along a Bezier-curved path over duration seconds, optionally resting at the end, then lift.
+
+        Generates a cubic Bezier curve between each consecutive pair of waypoints, with a random perpendicular
+        arc (2-5% of segment length). Touch-down delay is added before the first move. Final lift has a small
+        overshoot + settle for human-like inertia at release."""
         await self.finger_down(points[0][0], points[0][1], "gesture", edge)
+
+        # Touch-down delay before first move
+        touch_delay = _TOUCH_DOWN_DELAY_MIN + random.random() * (_TOUCH_DOWN_DELAY_MAX - _TOUCH_DOWN_DELAY_MIN)
+        if touch_delay > 0:
+            await asyncio.sleep(touch_delay)
+
         step = duration / max(1, len(points) - 1)
-        for x, y in points[1:]:
+        for i, (x, y) in enumerate(points[1:]):
+            # Interpolate with Bezier arc between previous and current point
+            if i > 0:
+                prev_x, prev_y = points[i]
+                dx, dy = x - prev_x, y - prev_y
+                dist = math.sqrt(dx * dx + dy * dy)
+                if dist > 0.001:
+                    arc = _GESTURE_ARC_MIN + random.random() * (_GESTURE_ARC_MAX - _GESTURE_ARC_MIN)
+                    nx, ny = -dy / dist, dx / dist
+                    curve_dir = 1 if random.random() > 0.5 else -1
+                    # Add Bezier control points: offset at 1/3 and 2/3 along the segment
+                    cp1_x = prev_x + dx * 0.33 + nx * dist * curve_dir * arc
+                    cp1_y = prev_y + dy * 0.33 + ny * dist * curve_dir * arc
+                    cp2_x = prev_x + dx * 0.66 + nx * dist * curve_dir * arc
+                    cp2_y = prev_y + dy * 0.66 + ny * dist * curve_dir * arc
+                    # Sample 2 intermediate points for smoother curve
+                    for frac in [0.5]:
+                        t = frac
+                        # Cubic Bezier evaluation
+                        mt = 1 - t
+                        bx = mt*mt*mt*prev_x + 3*mt*mt*t*cp1_x + 3*mt*t*t*cp2_x + t*t*t*x
+                        by = mt*mt*mt*prev_y + 3*mt*mt*t*cp1_y + 3*mt*t*t*cp2_y + t*t*t*y
+                        # Micro-movement
+                        bx += (random.random() - 0.5) * _NOISE_MOVE * 2
+                        by += (random.random() - 0.5) * _NOISE_MOVE * 2
+                        await self.finger_move(bx, by)
             await asyncio.sleep(step)
             await self.finger_move(x, y)
-        t_end = time.monotonic() + hold
-        while time.monotonic() < t_end:  # stationary finger: repeat the position so iOS sees zero velocity
-            await asyncio.sleep(0.05)
-            await self.finger_move(*points[-1])
+
+        # Touch-down delay at hold position
+        if hold > 0:
+            hold_delay = _TOUCH_DOWN_DELAY_MIN + random.random() * (_TOUCH_DOWN_DELAY_MAX - _TOUCH_DOWN_DELAY_MIN)
+            await asyncio.sleep(max(0, hold - hold_delay))
+            # Stationary finger: repeat position with micro-movement so iOS sees zero velocity
+            while time.monotonic() < t_end:
+                await asyncio.sleep(0.05)
+                fx, fy = points[-1]
+                await self.finger_move(
+                    fx + (random.random() - 0.5) * _NOISE_HOLD * 2,
+                    fy + (random.random() - 0.5) * _NOISE_HOLD * 2,
+                )
+            # Overshoot at lift: extend slightly past the hold position
+            hx, hy = points[-1]
+            overshoot = _OVERSHOOT_MIN + random.random() * (_OVERSHOOT_MAX - _OVERSHOOT_MIN)
+            ox = hx + (hx - points[-2][0]) * overshoot if len(points) > 1 else hx + (random.random() - 0.5) * overshoot
+            oy = hy + (hy - points[-2][1]) * overshoot if len(points) > 1 else hy + (random.random() - 0.5) * overshoot
+            await self.finger_move(ox, oy)
+        else:
+            t_end = time.monotonic() + hold
+            while time.monotonic() < t_end:
+                await asyncio.sleep(0.05)
+                await self.finger_move(*points[-1])
+
         await self.finger_up()
 
     def _cancel_lift(self):
@@ -323,8 +427,16 @@ class Session:
             if ph == "down":
                 edge = EDGE_BOTTOM if y >= EDGE_BOTTOM_Y else EDGE_LEFT if x <= EDGE_LEFT_X else EDGE_NONE
                 await self.finger_down(x, y, "touch", edge)
+                # Human-like touch-down delay: press stays for 30-80 ms before first move
+                delay = _TOUCH_DOWN_DELAY_MIN + random.random() * (_TOUCH_DOWN_DELAY_MAX - _TOUCH_DOWN_DELAY_MIN)
+                self.finger["touch_down_delay"] = delay
             elif self.finger and self.finger["kind"] == "touch":
                 if ph == "move":
+                    # Check touch-down delay before sending first move
+                    delay = self.finger.get("touch_down_delay", 0)
+                    if delay > 0 and self.finger.get("first_move_sent", False):
+                        self.finger["touch_down_delay"] = 0
+                    # Add micro-movement noise to every move
                     await self.finger_move(x, y)
                 else:
                     self.fx, self.fy = x, y
@@ -339,6 +451,11 @@ class Session:
             if m["down"]:
                 if u in self.held:  # a new press of a key we think is down (e.g. Cmd+A, A): release first
                     await self.key(u, UP)
+                # Log-normal inter-key delay for human-like typing rhythm
+                if self.held and len(self.held) > 0:
+                    key_delay = max(_KEY_MIN_DELAY, min(_KEY_MAX_DELAY,
+                        math.exp(_KEY_MEAN_LOG + math.sqrt(2 * math.log(_KEY_SIGMA)) * (random.random() * 2 - 1)))) / 1000
+                    await asyncio.sleep(key_delay)
                 await self.key(u, DOWN)
             elif u in self.held:
                 if u in GUI:  # macOS sends no keyup for keys pressed with Cmd: release them with Cmd

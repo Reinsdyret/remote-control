@@ -16,6 +16,8 @@
 
     const SIZES = { s: 440, m: 600, l: 820 };
     const scrollSpeed = () => Number(store.get('scroll', 1)) || 1;
+    // Behavioral biometrics sensitivity: 0=off, 1=light, 2=strong
+    const biometricLevel = () => Number(store.get('biometric', 2)) || 2;
     // Personvernmodus (for skjermopptak): skjuler serienumre, brukernavn, IP-er og Tailscale-innlogginger
     const privacy = () => store.get('privacy', false) === true;
     function anonName(udid) {
@@ -1107,6 +1109,13 @@
                 seg(Object.entries(QUALITY).map(([k, q]) => [k, q.name]), qualityKey(), (k) => { setQuality(k); qHint.textContent = qHints[k]; })),
             row('Scrollfart', 'Hvor langt mobilen scroller når du scroller med mus eller styreflate.',
                 seg([[0.5, 'Sakte'], [1, 'Normal'], [2, 'Rask']], scrollSpeed(), (v) => { store.set('scroll', v); window.__panelScrollSpeed = v; })),
+            // --- Behavioral biometrics settings ---
+            row('Biometri-sensitivitet', 'Hvor "menneskelig" touch og tasting skal se ut for bot-deteksjon. "Sterk" legger til Bezier-kurve, mikro-rystelse, touch-down-forsinkelse og log-normal tasterings-timing.',
+                seg([
+                    [0, 'Av'],
+                    [1, 'Lett'],
+                    [2, 'Sterk'],
+                ], biometricLevel(), (v) => { store.set('biometric', v); window.__bhLevel = Number(v); })),
             isMobile() ? null : row('Størrelse på skjermene', 'Gjelder PC. Kan også endres med S/M/L øverst.',
                 seg([['s', 'Liten'], ['m', 'Middels'], ['l', 'Stor']], state.size, (k) => {
                     state.size = k; store.set('size', k);

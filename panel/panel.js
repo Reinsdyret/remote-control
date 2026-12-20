@@ -1233,6 +1233,8 @@
                     });
                     if (!r.ok) throw new Error(r.status === 429 ? 'For mange forsøk. Vent litt.' : 'Feil brukernavn eller passord.');
                     pass.value = '';
+                    // Strømmebiblioteket ble avvist før innlogging: last siden på nytt med den nye økten
+                    if (!window.WsScrcpy) { location.reload(); return; }
                     start();
                 } catch (e2) {
                     err.textContent = e2.message;
@@ -1346,18 +1348,20 @@
     mq.addEventListener('change', () => { if (ui) { closeAll(); if (state.viewer) closeViewer(true); renderAll(); } });
 
     (async function init() {
-        if (!window.WsScrcpy && !DEMO) {
-            document.getElementById('app').replaceChildren(h('p', { text: 'Fant ikke strømmebiblioteket (ws-scrcpy.umd.js).' }));
-            return;
-        }
         if (DEMO) return start();
+        // Innlogging sjekkes FØRST: appen gir bare ut strømmebiblioteket (ws-scrcpy.umd.js) til
+        // innloggede, så uten gyldig økt (f.eks. etter omstart) mangler det og innloggingen må vises.
         try {
             await ensureToken();
             const who = await me();
             if (who && who.authEnabled && !who.user) return showLogin();
-            start();
         } catch {
-            showLogin();
+            return showLogin();
         }
+        if (!window.WsScrcpy) {
+            document.getElementById('app').replaceChildren(h('p', { text: 'Fant ikke strømmebiblioteket (ws-scrcpy.umd.js). Last siden på nytt.' }));
+            return;
+        }
+        start();
     })();
 })();

@@ -23,5 +23,10 @@ node_modules/
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Python cache
 __pycache__/
 *.pyc
+
+# Windows: Node, adb, uv og Python lastet ned av setup.ps1
+tools/

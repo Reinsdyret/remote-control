@@ -179,7 +179,7 @@ Windows has its own scripts that do the same as the `.sh` ones: `setup.ps1`, `st
 
 0. **Use a single-user PC.** See [Windows: security](#windows-security) below. Other accounts on the same PC can reach things this setup cannot lock down.
 1. Download or clone the repository to a folder without `"` or `%` in its path, e.g. `C:\Users\<you>\remote-control`.
-2. Double-click `setup.cmd`. Clone the repository under your own user folder (e.g. `C:\Users\<you>\remote-control`), where only you, SYSTEM and Administrators have access by default. If anyone else can write to the folder or anything directly in it, both `setup.cmd` and `start.cmd` refuse to run. Setup does not try to lock such a folder afterwards, because its files may already have been changed: delete it and clone again under your user folder. Then setup installs everything **for your user only**, into the repository's `tools\` folder:
+2. Double-click `setup.cmd`. Your user folder is the right place because only you, SYSTEM and Administrators have access there by default. If anyone else can write to the folder or anything directly in it, both `setup.cmd` and `start.cmd` refuse to run. Setup does not try to lock such a folder afterwards, because its files may already have been changed: delete it and clone again under your user folder. Then setup installs everything **for your user only**, into the repository's `tools\` folder:
    - Node `NODE_VERSION`, from nodejs.org, checked against a SHA-256 pinned in `scripts\common.ps1` (not fetched at setup time)
    - Android platform-tools (adb), pinned version from dl.google.com, checked by SHA-256 and SHA-1 plus Google's Authenticode signature
    - uv, pinned version from GitHub, checked by SHA-256

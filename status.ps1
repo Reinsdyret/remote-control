@@ -29,6 +29,11 @@ if ($Ts) {
     Write-Host '  -- serve:'
     (Get-NativeOutput -Exe $Ts -ArgList @('serve', 'status')) -split "`n" | ForEach-Object { Write-Host "  $_" }
     if (Test-FunnelOn $Ts) { Write-Host '  !!! FUNNEL ER PÅ – kjør stop.cmd og slå av Funnel' } else { Write-Host '  funnel: av' }
+    # tailscale serve --bg lagres i Tailscale og blir stående (også etter omstart) til stop.cmd slår det av
+    if ((Get-Serve443Owner -Json (Get-ServeJson $Ts) -LogPort $LOG_PORT) -eq 'ours' -and -not (Test-Running 'proxy')) {
+        Write-Host "  !!! tailscale serve (HTTPS 443 -> 127.0.0.1:$LOG_PORT) er fortsatt på, men logg-proxyen kjører ikke."
+        Write-Host '      Kjør stop.cmd for å slå det av (ellers kan et annet program som tar porten nås fra tailnettet).'
+    }
 }
 
 Write-Host '== Android-mobiler (adb) =='
@@ -46,7 +51,10 @@ if (-not (Test-IosEnabled)) {
     Write-Host '  iOS-broen kjører ikke'
     if (-not (Test-AppleMobileDevice)) { Write-Host '  (Apple Mobile Device Support mangler – installer «Apple Devices» fra Microsoft Store)' }
 } else {
-    $r = Invoke-Local -Url "http://127.0.0.1:$IOS_PORT/devices" -Headers @{ 'X-Bridge-Token' = (Get-BridgeToken) } -TimeoutSec 3
+    $tok = Get-BridgeToken
+    $r = @{ Status = 0; Body = '' }
+    if ($tok) { $r = Invoke-Local -Url "http://127.0.0.1:$IOS_PORT/devices" -Headers @{ 'X-Bridge-Auth' = (New-BridgeAuth -Token $tok -Target '/devices') } -TimeoutSec 3 }
+    $tok = $null
     if ($r.Status -ne 200 -or -not $r.Body) {
         Write-Host '  iOS-broen svarer ikke (se logs\ios-bridge.log)'
     } else {

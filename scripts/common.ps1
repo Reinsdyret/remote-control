@@ -263,7 +263,8 @@ function Get-CmdWrapperArgs {
         if ($s.Contains('"') -or $s.Contains('%')) { throw "ugyldig tegn (`" eller %) i «$s». Flytt prosjektmappen til en sti uten slike tegn." }
     }
     $parts = @('"' + $Exe + '"') + @($ArgList | ForEach-Object { '"' + $_ + '"' })
-    return '/d /s /c "' + ($parts -join ' ') + ' >> "' + $Log + '" 2>&1"'
+    # /d: ingen AutoRun fra registeret. /v:off: ingen !variabel!-utvidelse (sti med ! tolkes aldri). /s /c: hele resten som én kommando.
+    return '/d /v:off /s /c "' + ($parts -join ' ') + ' >> "' + $Log + '" 2>&1"'
 }
 
 # Starter et konsollprogram skjult i eget konsollvindu (overlever at dette vinduet lukkes),
@@ -334,24 +335,115 @@ function ConvertFrom-Netstat {
     return $res
 }
 
+# Alle som lytter på én port (hvilken som helst adresse, hvilken som helst eier)
+function Get-PortListeners { param([int]$Port) return @(Get-Listeners | Where-Object { $_.Port -eq $Port }) }
+
+# Prosesstabellen: PID -> @{ Parent; Created (UTC, eller $null) }
+function Get-ProcessTable {
+    $all = @()
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch {
+        try { $all = @(Get-WmiObject Win32_Process -ErrorAction Stop) } catch { $all = @() }
+    }
+    $t = @{}
+    foreach ($p in $all) {
+        $created = $null
+        try {
+            if ($p.CreationDate -is [datetime]) { $created = $p.CreationDate.ToUniversalTime() }
+            elseif ($p.CreationDate) { $created = [Management.ManagementDateTimeConverter]::ToDateTime([string]$p.CreationDate).ToUniversalTime() }
+        } catch { }
+        $t[[int]$p.ProcessId] = @{ Parent = [int]$p.ParentProcessId; Created = $created }
+    }
+    return $t
+}
+
+# Er prosessen $ProcessId lik $RootId eller et barn/barnebarn av den? Hver forelder må være startet før barnet,
+# så en gjenbrukt PID (forelderen er død, en annen prosess har fått nummeret) aldri teller.
+function Test-DescendantOf {
+    param([int]$ProcessId, [int]$RootId, [hashtable]$Table)
+    $cur = $ProcessId
+    for ($i = 0; $i -lt 32; $i++) {
+        if ($cur -eq $RootId) { return $true }
+        if (-not $Table.ContainsKey($cur)) { return $false }
+        $par = $Table[$cur].Parent
+        if ($par -le 4 -or $par -eq $cur -or -not $Table.ContainsKey($par)) { return $false }
+        $c1 = $Table[$cur].Created; $c0 = $Table[$par].Created
+        if ($null -eq $c0 -or $null -eq $c1 -or $c0 -gt $c1) { return $false }
+        $cur = $par
+    }
+    return $false
+}
+
+# Venter til porten lytter, og bare fra den sporede prosessen $RootId eller dens barn.
+#   'ok'      : alle lyttere på porten er våre (minst én)
+#   'foreign' : noe annet lytter på porten (en annen bruker eller et annet program) – ikke send noe dit
+#   'dead'    : den sporede prosessen er borte
+#   'timeout' : ingen lytter innen $Seconds
+function Wait-OwnListener {
+    param([int]$Port, [int]$RootId, [int]$Seconds)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ($true) {
+        $l = @(Get-PortListeners -Port $Port)
+        if ($l.Count -gt 0) {
+            $t = Get-ProcessTable
+            $bad = @($l | Where-Object { -not (Test-DescendantOf -ProcessId $_.ProcessId -RootId $RootId -Table $t) })
+            if ($bad.Count -gt 0) {
+                $script:ForeignListeners = $bad
+                return 'foreign'
+            }
+            return 'ok'
+        }
+        if (-not (Get-Process -Id $RootId -ErrorAction SilentlyContinue)) { return 'dead' }
+        if ([DateTime]::UtcNow -gt $deadline) { return 'timeout' }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 function Test-LoopbackAddress { param([string]$Address) return ($Address -eq '127.0.0.1' -or $Address -eq '::1') }
 
 function Get-ExposedListeners { return @(Get-Listeners | Where-Object { -not (Test-LoopbackAddress $_.Address) }) }
 
 # ---------- Prosesser fra prosjektmappen ----------
 
-# Prosesser hvis kommandolinje peker inn i en av undermappene (f.eks. 'ios', 'app', 'proxy').
+# Våre prosesser, for opprydding: bare kjente program + skript med full sti i prosjektmappen, pluss trærne
+# under de sporede PID-ene. Aldri noe annet (en editor med en fil fra prosjektet åpen blir ikke truffet).
+#   'app'   : node.exe ...\app\ws-scrcpy-web\dist\index.js        + treet under run\app.pid
+#   'proxy' : node.exe ...\proxy\access-log-proxy.mjs              + treet under run\proxy.pid
+#   'ios'   : python.exe ...\ios\bridge.py | hidworker.py | shotcap.py + treet under run\ios-bridge.pid
 function Get-RepoProcesses {
     param([string[]]$Subdirs)
     if (-not $script:IsWin) { return @() }
-    $needles = @($Subdirs | ForEach-Object { (Join-Path $Dir $_).TrimEnd('\') + '\' })
+    $rules = @()
+    $roots = @()
+    foreach ($k in $Subdirs) {
+        switch ($k) {
+            'app' { $rules += @{ Names = @('node.exe'); Scripts = @((Join-Path $AppDir 'dist\index.js')) }; $roots += 'app' }
+            'proxy' { $rules += @{ Names = @('node.exe'); Scripts = @((Join-Path $Dir 'proxy\access-log-proxy.mjs')) }; $roots += 'proxy' }
+            'ios' {
+                $rules += @{ Names = @('python.exe', 'pythonw.exe'); Scripts = @('bridge.py', 'hidworker.py', 'shotcap.py' | ForEach-Object { Join-Path $IosDir $_ }) }
+                $roots += 'ios-bridge'
+            }
+        }
+    }
     $all = @()
     try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch {
         try { $all = @(Get-WmiObject Win32_Process -ErrorAction Stop) } catch { $all = @() }
     }
+    $rootIds = @($roots | ForEach-Object { Get-PidOf $_ } | Where-Object { $_ })
+    $table = $null
+    if ($rootIds.Count -gt 0) { $table = Get-ProcessTable }
     return @($all | Where-Object {
-            $cl = $_.CommandLine
-            $_.ProcessId -ne $PID -and $cl -and @($needles | Where-Object { $cl.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
+            $p = $_
+            if ($p.ProcessId -eq $PID) { return $false }
+            foreach ($r in $rootIds) { if (Test-DescendantOf -ProcessId $p.ProcessId -RootId $r -Table $table) { return $true } }
+            $cl = [string]$p.CommandLine
+            if (-not $cl) { return $false }
+            foreach ($rule in $rules) {
+                if ($rule.Names -notcontains ([string]$p.Name).ToLowerInvariant()) { continue }
+                foreach ($sc in $rule.Scripts) {
+                    if ($cl.IndexOf($sc, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+                }
+            }
+            return $false
         })
 }
 
@@ -360,39 +452,191 @@ function Get-RepoProcesses {
 function Test-IosEnabled { return ($IOS_ENABLED -eq '1') }
 function Test-IosInstalled { return ((Test-Path -LiteralPath $IosPy) -and (Test-Path -LiteralPath (Join-Path $IosDir 'bridge.py'))) }
 
-# 32 tilfeldige byte som heks (64 tegn)
-function New-HexToken {
-    $b = New-Object byte[] 32
+function ConvertTo-Hex { param([byte[]]$Bytes) return (($Bytes | ForEach-Object { $_.ToString('x2') }) -join '') }
+
+function Get-RandomBytes {
+    param([int]$Count)
+    $b = New-Object byte[] $Count
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($b) } finally { $rng.Dispose() }
-    return (($b | ForEach-Object { $_.ToString('x2') }) -join '')
+    return , $b
 }
 
-# Bare innlogget bruker får tilgang (arv fjernes). Bruker SID, så navn med mellomrom/domene virker.
+# 32 tilfeldige byte som heks (64 tegn)
+function New-HexToken { return (ConvertTo-Hex (Get-RandomBytes 32)) }
+
+# ---------- Tilgangslister (ACL) ----------
+
+$SID_SYSTEM = 'S-1-5-18'
+$SID_ADMINS = 'S-1-5-32-544'
+$SID_CREATOR_OWNER = 'S-1-3-0'
+# Rettigheter som lar noen endre innholdet: skrive/lage filer og mapper, slette, endre ACL/eier (også generiske biter)
+$FS_WRITE_MASK = 0x500D0156
+
+function Get-UserSid { return [Security.Principal.WindowsIdentity]::GetCurrent().User }
+
+function Resolve-SidName {
+    param([string]$Sid)
+    try { return ((New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value + " ($Sid)") } catch { return $Sid }
+}
+
+# Hvem andre enn deg, SYSTEM og Administratorer kan skrive i (eller eier) $Path? Liste med beskrivelser; tom = ok.
+function Get-ForeignWriters {
+    param([string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    $me = (Get-UserSid).Value
+    $okOwners = @($me, $SID_SYSTEM, $SID_ADMINS)
+    $okSids = $okOwners + @($SID_CREATOR_OWNER)
+    $out = @()
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($okOwners -notcontains $owner) { $out += "eies av $(Resolve-SidName $owner)" }
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        $sid = $r.IdentityReference.Value
+        if ($okSids -contains $sid) { continue }
+        if (([int64]$r.FileSystemRights -band $FS_WRITE_MASK) -ne 0) { $out += "$(Resolve-SidName $sid) kan skrive ($($r.FileSystemRights))" }
+    }
+    return $out
+}
+
+# Prosjektmappen og alt rett under den: kan noen andre enn deg, SYSTEM og Administratorer endre skriptene,
+# programmene eller nøkkelen? Liste med «sti: problem»; tom = ok.
+function Get-RepoAclProblems {
+    $out = @()
+    $items = @(Get-Item -LiteralPath $Dir -Force) + @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)
+    foreach ($it in $items) {
+        try {
+            foreach ($w in @(Get-ForeignWriters -Path $it.FullName)) { $out += "$($it.FullName): $w" }
+        } catch { $out += "$($it.FullName): kunne ikke lese tilgangslisten ($($_.Exception.Message))" }
+    }
+    return $out
+}
+
+# setup: lås prosjektmappen til deg, SYSTEM og Administratorer (arv fra mappen over fjernes; undermapper arver dette).
+function Lock-RepoDir {
+    $sid = (Get-UserSid).Value
+    $code = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/inheritance:r', '/grant:r',
+        "*${sid}:(OI)(CI)F", "*${SID_SYSTEM}:(OI)(CI)F", "*${SID_ADMINS}:(OI)(CI)F", '/q')
+    if ($code -ne 0) { throw "icacls feilet for $Dir" }
+    # Eksplisitte regler for andre på selve mappen blir stående etter /grant:r; fjern dem
+    $acl = Get-Acl -LiteralPath $Dir
+    foreach ($r in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        $other = $r.IdentityReference.Value
+        if (@($sid, $SID_SYSTEM, $SID_ADMINS) -notcontains $other) {
+            $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/remove:g', "*$other", '/q')
+            $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/remove:d', "*$other", '/q')
+        }
+    }
+    # Undermapper/filer med egne regler: tilbake til bare arv fra prosjektmappen
+    foreach ($p in @(Get-RepoAclProblems)) {
+        $path = $p.Substring(0, $p.IndexOf(': '))
+        if ($path -ne $Dir) { $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($path, '/reset', '/T', '/C', '/q') }
+    }
+}
+
+# Setter en helt ny tilgangsliste (bare DACL; eier endres ikke).
+function Set-FreshAcl {
+    param([string]$Path, $Security)
+    $item = Get-Item -LiteralPath $Path -Force
+    $ext = 'System.IO.FileSystemAclExtensions' -as [type]
+    if ($ext) { $ext::SetAccessControl($item, $Security) } else { $item.SetAccessControl($Security) }
+}
+
+function New-UserOnlySecurity {
+    param([switch]$Directory)
+    $sid = Get-UserSid
+    if ($Directory) {
+        $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    } else {
+        $sec = New-Object System.Security.AccessControl.FileSecurity
+        $inh = [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl,
+                $inh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+    return $sec
+}
+
+# Er $Path eid av deg, med beskyttet tilgangsliste der bare du står? $null = ja, ellers hva som er galt.
+function Test-UserOnlyAcl {
+    param([string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    $me = (Get-UserSid).Value
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne $me) { return "eies av $(Resolve-SidName $owner)" }
+    if (-not $acl.AreAccessRulesProtected) { return 'arver tilgang fra mappen over' }
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -eq 0) { return 'har ingen tilgangsregler' }
+    foreach ($r in $rules) {
+        if ($r.IdentityReference.Value -ne $me) { return "gir tilgang til $(Resolve-SidName $r.IdentityReference.Value)" }
+    }
+    return $null
+}
+
+# Bare innlogget bruker får tilgang: helt ny, beskyttet tilgangsliste (arv og alle tidligere regler, også
+# eksplisitte, fjernes). Bruker SID, så navn med mellomrom/domene virker. Sjekkes etterpå.
 function Protect-UserOnly {
     param([string]$Path, [switch]$Directory)
     if (-not $script:IsWin) { return }
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $perm = if ($Directory) { '(OI)(CI)F' } else { '(R,W)' }
-    $code = Invoke-Native -Exe 'icacls.exe' -ArgList @($Path, '/inheritance:r', '/grant:r', "*${sid}:$perm", '/q')
-    if ($code -ne 0) { throw "icacls feilet for $Path" }
+    $me = (Get-UserSid).Value
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne $me) { throw "$Path eies av $(Resolve-SidName $owner), ikke av deg. Slett den (som den som eier den) og prøv igjen." }
+    Set-FreshAcl -Path $Path -Security (New-UserOnlySecurity -Directory:$Directory)
+    $why = Test-UserOnlyAcl -Path $Path
+    if ($why) { throw "klarte ikke å låse $Path til bare deg: $why" }
 }
 
-# Lager run\ios\bridge.token: tom fil først, så tilgangsliste, så innholdet (ingen lesbar mellomtilstand).
+# Lager run\ios\bridge.token: ny fil (CreateNew) som fødes med tilgangsliste bare for deg, så sjekkes listen,
+# så skrives innholdet. Finnes filen fra før og ikke kan slettes, stopper vi.
 function New-BridgeToken {
     if (-not (Test-Path -LiteralPath $IosTokenDir)) { $null = New-Item -ItemType Directory -Path $IosTokenDir -Force }
     Protect-UserOnly -Path $IosTokenDir -Directory
     Remove-Item -LiteralPath $IosTokenFile -Force -ErrorAction SilentlyContinue
-    $null = New-Item -ItemType File -Path $IosTokenFile -Force
-    Protect-UserOnly -Path $IosTokenFile
-    $tok = New-HexToken
-    Write-Utf8NoBom -Path $IosTokenFile -Text $tok
+    if (Test-Path -LiteralPath $IosTokenFile) { throw "$IosTokenFile finnes fra før og kan ikke slettes" }
+    $sec = New-UserOnlySecurity
+    $sec.SetOwner((Get-UserSid))
+    $rights = [System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::ReadPermissions
+    $ext = 'System.IO.FileSystemAclExtensions' -as [type]
+    if ($ext) {
+        $fs = $ext::Create((New-Object System.IO.FileInfo $IosTokenFile), [System.IO.FileMode]::CreateNew, $rights,
+            [System.IO.FileShare]::Read, 4096, [System.IO.FileOptions]::None, $sec)
+    } else {
+        $fs = New-Object System.IO.FileStream($IosTokenFile, [System.IO.FileMode]::CreateNew, $rights,
+            [System.IO.FileShare]::Read, 4096, [System.IO.FileOptions]::None, $sec)
+    }
+    try {
+        $why = Test-UserOnlyAcl -Path $IosTokenFile
+        if ($why) { throw "nøkkelfilen $IosTokenFile $why" }
+        $tok = New-HexToken
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($tok)
+        $fs.Write($bytes, 0, $bytes.Length)
+    } catch {
+        $fs.Dispose(); $fs = $null
+        Remove-Item -LiteralPath $IosTokenFile -Force -ErrorAction SilentlyContinue
+        throw
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
     return $tok
 }
 
 function Get-BridgeToken {
     if (-not (Test-Path -LiteralPath $IosTokenFile)) { return '' }
     return ([System.IO.File]::ReadAllText($IosTokenFile)).Trim()
+}
+
+# X-Bridge-Auth for én forespørsel til iOS-broen (se ios/PROTOCOL.md): engangs, gjelder bare denne metoden og
+# stien i 5 sekunder. Selve nøkkelen sendes aldri.
+function New-BridgeAuth {
+    param([Parameter(Mandatory)][string]$Token, [string]$Method = 'GET', [Parameter(Mandatory)][string]$Target)
+    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $nonce = ConvertTo-Hex (Get-RandomBytes 8)
+    $h = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::ASCII.GetBytes($Token))
+    try {
+        $mac = ConvertTo-Hex ($h.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$ts|$nonce|$($Method.ToUpperInvariant())|$Target")))
+    } finally { $h.Dispose() }
+    return "$ts.$nonce.$mac"
 }
 
 # Apple Mobile Device Support (fra «Apple Devices» i Microsoft Store, eller iTunes) gir USB-driveren og usbmuxd.
@@ -466,6 +710,91 @@ function Get-Serve443Owner {
     $mine = @($h | Where-Object { $_.Path -eq '/' -and $_.Target -match "^Proxy=http://127\.0\.0\.1:$LogPort/?$" })
     if ($mine.Count -eq $h.Count) { return 'ours' }
     return 'other'
+}
+
+# Advarsler om Tailscale-oppsettet (start.ps1). Stopper ikke: det er lov, men du bør vite det.
+function Write-TailnetWarnings {
+    param($Status, [string]$Tailscale, [int]$LogPort)
+    $self = Get-Prop $Status 'Self'
+    $myId = Get-Prop $self 'UserID'
+    $peers = Get-Prop $Status 'Peer'
+    $users = Get-Prop $Status 'User'
+    $others = @()
+    if ($peers -and $null -ne $myId) {
+        foreach ($pp in $peers.PSObject.Properties) {
+            $uid = Get-Prop $pp.Value 'UserID'
+            if ($null -ne $uid -and $uid -ne $myId) {
+                $login = $null
+                if ($users) { $login = Get-Prop (Get-Prop $users ([string]$uid)) 'LoginName' }
+                $name = if ($login) { $login } else { "bruker $uid" }
+                $host_ = [string](Get-Prop $pp.Value 'HostName')
+                $others += "$name ($host_)"
+            }
+        }
+    }
+    if ($others.Count -gt 0) {
+        Write-Host 'ADVARSEL: tailnettet ditt har maskiner som tilhører andre brukere (delt tailnet / jobb-tailnet):'
+        $others | Select-Object -Unique -First 10 | ForEach-Object { Write-Host "  $_" }
+        Write-Host '  Alle i tailnettet kan nå innloggingssiden. Bruk et eget, personlig tailnet, eller begrens med ACL i Tailscale admin.'
+    }
+    $json = Get-ServeJson $Tailscale
+    $foreign = @(Get-ServeHandlers -Json $json | Where-Object {
+            -not ($_.HostPort -match ':443$' -and $_.Path -eq '/' -and $_.Target -match "^Proxy=http://127\.0\.0\.1:$LogPort/?$") })
+    $tcp = @()
+    try {
+        $sj = $json | ConvertFrom-Json
+        $t = Get-Prop $sj 'TCP'
+        if ($t) { $tcp = @($t.PSObject.Properties | ForEach-Object { $_.Name }) }
+    } catch { }
+    if ($foreign.Count -gt 0 -or $tcp.Count -gt 0) {
+        Write-Host 'ADVARSEL: tailscale serve har allerede oppsett som ikke er vårt (laget av noe annet):'
+        foreach ($h in $foreign) { Write-Host "  $($h.HostPort)$($h.Path) -> $($h.Target)" }
+        foreach ($p in $tcp) { Write-Host "  TCP-port $p" }
+        Write-Host "  Se `"$Tailscale`" serve status. Det blir stående; vi rører bare HTTPS 443 -> 127.0.0.1:$LogPort."
+    } elseif ((Get-Serve443Owner -Json $json -LogPort $LogPort) -eq 'ours') {
+        Write-Host 'Merk: tailscale serve fra en tidligere kjøring var fortsatt på (den blir stående til stop.cmd kjøres).'
+    }
+}
+
+# Andre brukere på PC-en kan nå adb (port 5037), appens port og Apple Mobile Device Service. Advar (stopper ikke).
+function Write-SharedPcWarning {
+    if (-not $script:IsWin) { return }
+    $me = (Get-UserSid).Value
+    $profiles = @()
+    try {
+        $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object {
+                -not $_.Special -and $_.SID -ne $me -and $_.SID -like 'S-1-5-21-*' })
+    } catch { }
+    $sessions = @()
+    $quser = Join-Path $env:SystemRoot 'System32\quser.exe'
+    if (Test-Path -LiteralPath $quser) {
+        $out = Get-NativeOutput -Exe $quser
+        $myName = $env:USERNAME
+        foreach ($line in @($out -split "`n" | Select-Object -Skip 1)) {
+            $n = ($line.TrimStart(' ', '>') -split '\s+')[0]
+            # quser kutter lange navn; sammenlign bare begynnelsen
+            if ($n -and -not $myName.StartsWith($n, [StringComparison]::OrdinalIgnoreCase)) { $sessions += $n }
+        }
+    }
+    if ($profiles.Count -gt 0 -or $sessions.Count -gt 0) {
+        Write-Host 'ADVARSEL: denne PC-en har flere brukere. Fjernstyringen er laget for en PC med bare én bruker:'
+        if ($profiles.Count -gt 0) {
+            $names = @($profiles | ForEach-Object { Split-Path -Leaf ([string]$_.LocalPath) } | Select-Object -First 10)
+            Write-Host "  Andre brukerprofiler: $($names -join ', ')"
+        }
+        if ($sessions.Count -gt 0) { Write-Host "  Andre som er logget på nå: $(@($sessions | Select-Object -Unique) -join ', ')" }
+        Write-Host '  Andre brukere kan bruke adb (port 5037) og dermed Android-mobilene, nå appens port og Apple-tjenesten.'
+        Write-Host '  Se README.md (Windows: sikkerhet). Fjern de andre kontoene, eller bruk en PC bare du har.'
+    }
+}
+
+# «navn (pid N)» for en prosess, også når den tilhører en annen bruker
+function Get-ProcessLabel {
+    param([int]$ProcessId)
+    $n = ''
+    try { $n = (Get-Process -Id $ProcessId -ErrorAction Stop).ProcessName } catch { }
+    if ($n) { return "$n (pid $ProcessId)" }
+    return "pid $ProcessId"
 }
 
 # ---------- state\installed.json ----------

@@ -17,6 +17,24 @@ if (Test-IsAdmin) {
     exit 1
 }
 
+# Prosjektmappen: bare du (og SYSTEM/Administratorer) skal kunne endre skript, programmer og nøkkelfiler.
+# start.cmd nekter å starte ellers. Lås mappen hvis noen andre har skrivetilgang.
+$aclProblems = @(Get-RepoAclProblems)
+if ($aclProblems.Count -gt 0) {
+    Write-Host 'Andre enn deg kan endre prosjektmappen:'
+    $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
+    Write-Host "Låser $Dir til din bruker, SYSTEM og Administratorer (icacls) ..."
+    Lock-RepoDir
+    $aclProblems = @(Get-RepoAclProblems)
+    if ($aclProblems.Count -gt 0) {
+        Write-Host 'STOPPER: klarte ikke å låse prosjektmappen:'
+        $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
+        Write-Host 'Flytt mappen inn under din egen brukermappe (f.eks. C:\Users\<deg>\remote-control) og kjør setup.cmd igjen.'
+        exit 1
+    }
+    Write-Host 'Prosjektmappen er låst til din bruker (ok)'
+}
+
 # git (henter ws-scrcpy-web)
 function Find-Git {
     $c = Get-Command 'git.exe' -ErrorAction SilentlyContinue

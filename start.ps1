@@ -12,6 +12,16 @@ $LOCAL = ($Rest -contains '--local') -or ($Rest -contains '-local')
 if (-not $script:IsWin) { Write-Host 'start.ps1 er for Windows. Bruk ./start.sh på Mac.'; exit 1 }
 if (Test-IsAdmin) { Write-Host 'Ikke kjør som administrator. Start start.cmd som vanlig bruker.'; exit 1 }
 
+# Kan andre brukere på PC-en endre skriptene, programmene eller nøkkelen? Da stopper vi (setup.cmd låser mappen).
+$aclProblems = @(Get-RepoAclProblems)
+if ($aclProblems.Count -gt 0) {
+    Write-Host 'STOPPER: andre enn deg (og SYSTEM/Administratorer) kan endre prosjektmappen:'
+    $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
+    Write-Host 'Kjør setup.cmd (den låser mappen til din bruker), eller flytt mappen inn under din egen brukermappe.'
+    exit 1
+}
+Write-SharedPcWarning
+
 foreach ($d in $Run, $Logs, $StateDir) { if (-not (Test-Path -LiteralPath $d)) { $null = New-Item -ItemType Directory -Path $d -Force } }
 Protect-UserOnly -Path $StateDir -Directory
 
@@ -19,12 +29,34 @@ foreach ($p in 'app', 'ios-bridge', 'proxy', 'keep-awake') {
     if (Test-Running $p) { Write-Host "Kjører allerede ($p). Bruk stop.cmd først."; exit 1 }
 }
 
+# Ingenting annet får lytte på våre porter før vi starter: en annen bruker eller et annet program som har tatt
+# en av dem, kunne ellers tatt imot det appen, broen eller proxyen skulle hatt.
+$busy = @(Get-Listeners)
+if ($busy.Count -gt 0) {
+    Write-Host "STOPPER: noe lytter allerede på port $APP_PORT/$LOG_PORT/$IOS_PORT (før vi har startet noe):"
+    foreach ($l in $busy) { Write-Host "  $($l.Address):$($l.Port) – $(Get-ProcessLabel $l.ProcessId)" }
+    Write-Host 'Stopp det (eller kjør stop.cmd hvis det er en gammel kjøring), eller velg andre porter i config.env.'
+    exit 1
+}
+
 function Fail {
     param([string]$Msg)
     Write-Host ''
     [Console]::Error.WriteLine("STOPPER: $Msg")
     try { & (Join-Path $Dir 'stop.ps1') *> $null } catch { }
+    Remove-Item -LiteralPath $IosTokenFile -Force -ErrorAction SilentlyContinue
     exit 1
+}
+
+# Lytter porten, og bare fra prosessen vi startet (eller dens barn)? Ellers stopp alt før noe sendes dit.
+function Assert-OwnListener {
+    param([int]$Port, [int]$RootId, [string]$What, [int]$Seconds)
+    $r = Wait-OwnListener -Port $Port -RootId $RootId -Seconds $Seconds
+    if ($r -eq 'foreign') {
+        $who = ($script:ForeignListeners | ForEach-Object { "$($_.Address):$($_.Port) – $(Get-ProcessLabel $_.ProcessId)" }) -join '; '
+        Fail "port $Port ($What) lytter fra en prosess vi ikke startet: $who. Noen annen kan ha tatt porten. Alt er stoppet."
+    }
+    return $r
 }
 
 if (-not (Test-Path -LiteralPath $NodeExe)) { Fail "fant ikke Node $NODE_VERSION – kjør setup.cmd" }
@@ -48,6 +80,7 @@ if (-not $LOCAL) {
         Fail "Tailscale er ikke tilkoblet (tilstand: $(Get-Prop $st 'BackendState')). Åpne Tailscale-appen, logg inn og slå den på."
     }
     $self = Get-Prop $st 'Self'
+    Write-TailnetWarnings -Status $st -Tailscale $Ts -LogPort $LOG_PORT
     if (Get-Prop $self 'DNSName') { $DnsName = ([string]$self.DNSName).TrimEnd('.') }
     if (-not $DnsName) { Fail 'fant ikke MagicDNS-navn. Slå på MagicDNS i Tailscale admin → DNS.' }
     $TsUrl = "https://$DnsName/"
@@ -71,11 +104,15 @@ Write-Host "Starter ws-scrcpy-web på 127.0.0.1:$APP_PORT ..."
 $appProc = Start-Tracked -Name 'app' -Exe $NodeExe -ArgList @((Join-Path $AppDir 'dist\index.js')) `
     -Log (Join-Path $Logs 'app-stdout.log') -WorkDir $AppDir -UnsetEnv @('WS_SCRCPY_ALLOW_REMOTE_ADMIN') `
     -Env @{ WS_SCRCPY_NO_BROWSER = '1'; WS_SCRCPY_WEB_PORT = "$APP_PORT"; DATA_ROOT = $DataRoot; DEPS_PATH = $DepsPath }
-if (-not (Wait-Http -Url "http://127.0.0.1:$APP_PORT/api/config" -Seconds 40)) { Fail 'appen startet ikke (se data\logs\ws-scrcpy-web.log og logs\app-stdout.log)' }
+if ((Assert-OwnListener -Port $APP_PORT -RootId $appProc.Id -What 'appen' -Seconds 40) -ne 'ok' -or
+    -not (Wait-Http -Url "http://127.0.0.1:$APP_PORT/api/config" -Seconds 20)) {
+    Fail 'appen startet ikke (se data\logs\ws-scrcpy-web.log og logs\app-stdout.log)'
+}
 
 # ---------- iOS-bro (iPhoner over USB). Feiler den, går Android videre som før. ----------
-# På Windows lytter broen på 127.0.0.1:IOS_PORT og krever et hemmelig token (run\ios\bridge.token,
-# bare lesbart for deg) i hver forespørsel, så verken nettsider (DNS-rebinding) eller andre brukere kan bruke den.
+# På Windows lytter broen på 127.0.0.1:IOS_PORT og krever en engangssignatur laget med et hemmelig token
+# (run\ios\bridge.token, bare lesbart for deg) i hver forespørsel, så verken nettsider (DNS-rebinding) eller andre
+# brukere kan bruke den. Selve tokenet sendes aldri; vi sender ingenting før porten er bekreftet å være broens.
 $IosOk = $false
 $IosEnv = @{}
 if (Test-IosEnabled) {
@@ -83,18 +120,22 @@ if (Test-IosEnabled) {
         Write-Host 'ADVARSEL: iPhone-støtte er ikke installert (kjør setup.cmd). Fortsetter med bare Android.'
     } else {
         if (-not (Test-AppleMobileDevice)) { Write-AppleDevicesHelp }
-        $tok = New-BridgeToken
+        $tok = $null
+        try { $tok = New-BridgeToken } catch { Fail "kunne ikke lage nøkkelfilen for iOS-broen: $($_.Exception.Message)" }
         Write-Host "Starter iOS-broen på 127.0.0.1:$IOS_PORT (med token) ..."
         # stdout og stderr til logg: hjelpeprosessene (HID, skjermbilder) arver dem
-        $null = Start-Tracked -Name 'ios-bridge' -Exe $IosPy -WorkDir $Dir `
+        $bridgeProc = Start-Tracked -Name 'ios-bridge' -Exe $IosPy -WorkDir $Dir `
             -ArgList @('-I', (Join-Path $IosDir 'bridge.py'), '--host', '127.0.0.1', '--port', "$IOS_PORT", '--token-file', $IosTokenFile) `
             -Log (Join-Path $Logs 'ios-bridge.log')
-        for ($i = 0; $i -lt 20; $i++) {
-            if (-not (Test-Running 'ios-bridge')) { break }
-            $r = Invoke-Local -Url "http://127.0.0.1:$IOS_PORT/devices" -Headers @{ 'X-Bridge-Token' = $tok }
-            if ($r.Status -eq 200 -and $r.Body -match '"list"') { $IosOk = $true; break }
-            Start-Sleep -Seconds 1
+        if ((Assert-OwnListener -Port $IOS_PORT -RootId $bridgeProc.Id -What 'iOS-broen' -Seconds 30) -eq 'ok') {
+            for ($i = 0; $i -lt 20; $i++) {
+                if (-not (Test-Running 'ios-bridge')) { break }
+                $r = Invoke-Local -Url "http://127.0.0.1:$IOS_PORT/devices" -Headers @{ 'X-Bridge-Auth' = (New-BridgeAuth -Token $tok -Target '/devices') }
+                if ($r.Status -eq 200 -and $r.Body -match '"list"') { $IosOk = $true; break }
+                Start-Sleep -Seconds 1
+            }
         }
+        $tok = $null
         if ($IosOk) {
             $IosEnv = @{ IOS_PORT = "$IOS_PORT"; IOS_TOKEN_FILE = $IosTokenFile }
         } else {
@@ -115,11 +156,26 @@ $proxyEnv = @{
 foreach ($k in $IosEnv.Keys) { $proxyEnv[$k] = $IosEnv[$k] }
 $unset = @('IOS_SOCK')
 if (-not $IosOk) { $unset += 'IOS_TOKEN_FILE' }
-$null = Start-Tracked -Name 'proxy' -Exe $NodeExe -ArgList @((Join-Path $Dir 'proxy\access-log-proxy.mjs')) `
+$proxyProc = Start-Tracked -Name 'proxy' -Exe $NodeExe -ArgList @((Join-Path $Dir 'proxy\access-log-proxy.mjs')) `
     -Log (Join-Path $Logs 'proxy-stdout.log') -Env $proxyEnv -UnsetEnv $unset
-if (-not (Wait-Http -Url "http://127.0.0.1:$LOG_PORT/api/config" -Seconds 10)) { Fail 'logg-proxy startet ikke (se logs\proxy-stdout.log)' }
+if ((Assert-OwnListener -Port $LOG_PORT -RootId $proxyProc.Id -What 'logg-proxyen' -Seconds 15) -ne 'ok' -or
+    -not (Wait-Http -Url "http://127.0.0.1:$LOG_PORT/api/config" -Seconds 10)) {
+    Fail 'logg-proxy startet ikke (se logs\proxy-stdout.log)'
+}
 
 # ---------- Sikkerhetssjekker ----------
+# Alle tre portene: bare våre prosesser lytter (sjekkes igjen rett før tailscale serve slås på)
+function Assert-AllOwnListeners {
+    $t = Get-ProcessTable
+    $roots = @{ $APP_PORT = (Get-PidOf 'app'); $LOG_PORT = (Get-PidOf 'proxy'); $IOS_PORT = (Get-PidOf 'ios-bridge') }
+    foreach ($l in @(Get-Listeners)) {
+        $root = $roots[$l.Port]
+        if (-not $root -or -not (Test-DescendantOf -ProcessId $l.ProcessId -RootId $root -Table $t)) {
+            Fail "port $($l.Port) lytter fra en prosess vi ikke startet ($($l.Address), $(Get-ProcessLabel $l.ProcessId)). Alt er stoppet."
+        }
+    }
+}
+Assert-AllOwnListeners
 $exposed = @(Get-ExposedListeners)
 if ($exposed.Count -gt 0) {
     Fail ("port $APP_PORT/$LOG_PORT/$IOS_PORT lytter på mer enn 127.0.0.1:`n" + (($exposed | ForEach-Object { "  $($_.Address):$($_.Port) (pid $($_.ProcessId))" }) -join "`n"))
@@ -167,6 +223,7 @@ $owner = Get-Serve443Owner -Json (Get-ServeJson $Ts) -LogPort $LOG_PORT
 if ($owner -eq 'other') {
     Fail "tailscale serve bruker allerede HTTPS-port 443 til noe annet. Se `"$Ts`" serve status, og fjern det selv hvis det kan fjernes."
 }
+Assert-AllOwnListeners
 Write-Host 'Slår på tailscale serve (HTTPS, kun tailnet) ...'
 if ((Invoke-Native -Exe $Ts -ArgList @('serve', '--bg', '--https=443', "http://127.0.0.1:$LOG_PORT")) -ne 0) {
     Fail 'tailscale serve feilet (er HTTPS Certificates slått på i admin → DNS?)'
@@ -177,4 +234,5 @@ Write-Host ''
 Write-Host '=============================================================='
 Write-Host " Klar. Åpne på mobilen din (med Tailscale på): $TsUrl"
 Write-Host ' Stopp med: stop.cmd      Status: status.cmd'
+Write-Host ' NB: tailscale serve blir stående i Tailscale (også etter omstart av PC-en) til du kjører stop.cmd.'
 Write-Host '=============================================================='

@@ -100,7 +100,7 @@ Windows har egne skript som gjør det samme som `.sh`-skriptene: `setup.ps1`, `s
 
 0. **Bruk en PC med bare én bruker** (se «Sikkerhet på Windows» under).
 1. Legg prosjektmappen et sted uten `"` eller `%` i stien. Kjør som vanlig bruker, ikke administrator.
-2. **`setup.cmd`** låser først prosjektmappen til deg, SYSTEM og Administratorer (icacls) hvis andre kan skrive i den. `start.cmd` sjekker det igjen og nekter å starte ellers. Så installerer setup alt **bare for deg**, i `tools\` i prosjektmappen:
+2. **`setup.cmd`**: hent prosjektet inn under din egen brukermappe (f.eks. `C:\Users\<deg>\remote-control`), der bare du, SYSTEM og Administratorer har tilgang som standard. Kan andre skrive i mappen eller noe rett under den, nekter både `setup.cmd` og `start.cmd` å kjøre. Setup låser ikke en slik mappe i etterkant, fordi filene allerede kan være endret: slett den og hent prosjektet på nytt under brukermappen din. Så installerer setup alt **bare for deg**, i `tools\` i prosjektmappen:
    - Node, med SHA-256 som står fast i `scripts\common.ps1` (hentes ikke ved oppsett)
    - adb (platform-tools), låst versjon, med SHA-256, SHA-1 og Googles signatur
    - uv, låst versjon, med SHA-256

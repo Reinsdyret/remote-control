@@ -19,20 +19,17 @@ if (Test-IsAdmin) {
 
 # Prosjektmappen: bare du (og SYSTEM/Administratorer) skal kunne endre skript, programmer og nøkkelfiler.
 # start.cmd nekter å starte ellers. Lås mappen hvis noen andre har skrivetilgang.
+# Mappen kan ikke låses i etterkant: har andre kunnet skrive i den, kan filer allerede være endret.
+# Da må prosjektet hentes på nytt inn under din egen brukermappe (der har bare du tilgang som standard).
 $aclProblems = @(Get-RepoAclProblems)
 if ($aclProblems.Count -gt 0) {
-    Write-Host 'Andre enn deg kan endre prosjektmappen:'
+    Write-Host 'STOPPER: andre enn deg (og SYSTEM/Administratorer) kan endre prosjektmappen:'
     $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
-    Write-Host "Låser $Dir til din bruker, SYSTEM og Administratorer (icacls) ..."
-    Lock-RepoDir
-    $aclProblems = @(Get-RepoAclProblems)
-    if ($aclProblems.Count -gt 0) {
-        Write-Host 'STOPPER: klarte ikke å låse prosjektmappen:'
-        $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
-        Write-Host 'Flytt mappen inn under din egen brukermappe (f.eks. C:\Users\<deg>\remote-control) og kjør setup.cmd igjen.'
-        exit 1
-    }
-    Write-Host 'Prosjektmappen er låst til din bruker (ok)'
+    Write-Host 'Filene her kan allerede være endret av noen andre, så mappen brukes ikke.'
+    Write-Host 'Slett mappen og hent prosjektet på nytt inn under din egen brukermappe, f.eks.:'
+    Write-Host '  cd $env:USERPROFILE; git clone <prosjekt-URL> remote-control'
+    Write-Host 'og kjør setup.cmd der.'
+    exit 1
 }
 
 # git (henter ws-scrcpy-web)

@@ -216,6 +216,12 @@ class AuthUnit(unittest.TestCase):
         now[0] += 9.5                                                        # still inside the window from its ts
         self.assertEqual(a.check(v, "GET", "/devices"), "replayed")
 
+    def test_odd_digits_are_malformed_not_errors(self):
+        a = self.bridge.Authenticator("k" * 64, clock=lambda: 1_000_000.0)
+        for ts in ("\u00b2", "\u00b9\u00b3", "\u0661\u0662", "-1", "1e3", " 1"):
+            self.assertEqual(a.check(f"{ts}.{'a' * 16}.{'b' * 64}", "GET", "/devices"), "malformed")
+        self.assertEqual(a.check(f"1.{'A' * 16}.{'b' * 64}", "GET", "/devices"), "malformed")
+
     def test_dacl_problem(self):
         d = self.bridge.dacl_problem
         me, other = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"

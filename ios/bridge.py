@@ -21,6 +21,7 @@ import asyncio
 import collections
 import hashlib
 import hmac
+import re
 import logging
 import os
 import sys
@@ -437,8 +438,8 @@ class Authenticator:
         if len(parts) != 3:
             return "no" if not value else "malformed"
         ts, nonce, mac = parts
-        if not (ts.isdigit() and len(ts) <= 16 and len(nonce) == 16 and len(mac) == 64
-                and all(c in "0123456789abcdef" for c in nonce + mac)):
+        if not (re.fullmatch(r"[0-9]{1,16}", ts) and re.fullmatch(r"[0-9a-f]{16}", nonce)
+                and re.fullmatch(r"[0-9a-f]{64}", mac)):
             return "malformed"
         now_ms = int(self.clock() * 1000)
         if abs(now_ms - int(ts)) > AUTH_WINDOW_MS:
@@ -488,7 +489,10 @@ class LocalOnly:
                 return await self._refuse(scope, send, 403, 4403, b"forbidden\n")
             if self.auth is not None:
                 method = "GET" if scope["type"] == "websocket" else scope.get("method", "")
-                why = self.auth.check(headers.get(AUTH_HEADER, "").strip(), method, self._target(scope))
+                try:
+                    why = self.auth.check(headers.get(AUTH_HEADER, "").strip(), method, self._target(scope))
+                except Exception:  # anything odd in the header is a refusal, never a 500
+                    why = "malformed"
                 if why:
                     log.warning("refused %s %s (%s bridge auth)", scope["type"], scope.get("path"), why)
                     return await self._refuse(scope, send, 401, 4401, b"unauthorized\n")

@@ -524,28 +524,6 @@ function Get-RepoAclProblems {
     return $out
 }
 
-# setup: lås prosjektmappen til deg, SYSTEM og Administratorer (arv fra mappen over fjernes; undermapper arver dette).
-function Lock-RepoDir {
-    $sid = (Get-UserSid).Value
-    $code = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/inheritance:r', '/grant:r',
-        "*${sid}:(OI)(CI)F", "*${SID_SYSTEM}:(OI)(CI)F", "*${SID_ADMINS}:(OI)(CI)F", '/q')
-    if ($code -ne 0) { throw "icacls feilet for $Dir" }
-    # Eksplisitte regler for andre på selve mappen blir stående etter /grant:r; fjern dem
-    $acl = Get-Acl -LiteralPath $Dir
-    foreach ($r in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
-        $other = $r.IdentityReference.Value
-        if (@($sid, $SID_SYSTEM, $SID_ADMINS) -notcontains $other) {
-            $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/remove:g', "*$other", '/q')
-            $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($Dir, '/remove:d', "*$other", '/q')
-        }
-    }
-    # Undermapper/filer med egne regler: tilbake til bare arv fra prosjektmappen
-    foreach ($p in @(Get-RepoAclProblems)) {
-        $path = $p.Substring(0, $p.IndexOf(': '))
-        if ($path -ne $Dir) { $null = Invoke-Native -Exe "$env:SystemRoot\System32\icacls.exe" -ArgList @($path, '/reset', '/T', '/C', '/q') }
-    }
-}
-
 # Setter en helt ny tilgangsliste (bare DACL; eier endres ikke).
 function Set-FreshAcl {
     param([string]$Path, $Security)

@@ -12,12 +12,12 @@ $LOCAL = ($Rest -contains '--local') -or ($Rest -contains '-local')
 if (-not $script:IsWin) { Write-Host 'start.ps1 er for Windows. Bruk ./start.sh på Mac.'; exit 1 }
 if (Test-IsAdmin) { Write-Host 'Ikke kjør som administrator. Start start.cmd som vanlig bruker.'; exit 1 }
 
-# Kan andre brukere på PC-en endre skriptene, programmene eller nøkkelen? Da stopper vi (setup.cmd låser mappen).
+# Kan andre brukere på PC-en endre skriptene, programmene eller nøkkelen? Da stopper vi.
 $aclProblems = @(Get-RepoAclProblems)
 if ($aclProblems.Count -gt 0) {
     Write-Host 'STOPPER: andre enn deg (og SYSTEM/Administratorer) kan endre prosjektmappen:'
     $aclProblems | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
-    Write-Host 'Kjør setup.cmd (den låser mappen til din bruker), eller flytt mappen inn under din egen brukermappe.'
+    Write-Host 'Filene kan allerede være endret. Slett mappen, hent prosjektet på nytt inn under din egen brukermappe og kjør setup.cmd der.'
     exit 1
 }
 Write-SharedPcWarning

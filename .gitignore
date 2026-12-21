@@ -23,3 +23,5 @@ node_modules/
 
 # Claude Code agent worktrees
 .claude/worktrees/
+__pycache__/
+*.pyc

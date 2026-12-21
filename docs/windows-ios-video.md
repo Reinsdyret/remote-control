@@ -89,7 +89,7 @@ or a lower resolution.
   - `av==19.1.0` (wheels for win_amd64, win_arm64 and macOS).
   - `ios/requirements-windows.txt`: the same `requirements.in` hash-locked for `x86_64-pc-windows-msvc`. It adds pywin32 and
     colorama. Install with `uv pip sync --require-hashes ios\requirements-windows.txt`.
-- **Testing on the Mac:** `IOS_VIDEO_BACKEND=screenshot` runs the Windows path on the Mac.
+- **Testing on the Mac:** `IOS_VIDEO_BACKEND=screenshot` runs the Windows path on the Mac. The Mac lock file leaves PyAV out (Windows only), so first run `uv pip install --python ios/.venv/bin/python av==19.1.0` in a test environment.
 
 ## Must be verified on a real Windows PC
 

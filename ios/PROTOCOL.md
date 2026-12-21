@@ -21,6 +21,11 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
   - It turns on screen-capture devices for its own process, captures the iPhone (AVFoundation, muxed device) and encodes H.264
     with VideoToolbox.
   - It writes framed Annex-B to stdout (the framing is defined by `ios/video.py`). It never opens a socket.
+- **The screenshot capture helper:** `ios/shotcap.py`, the video backend where ioscap cannot exist (Windows; also on a Mac
+  with `IOS_VIDEO_BACKEND=screenshot`). Same command line, stdin and stdout contract as ioscap, so the WebSocket output is
+  identical. It opens its own userspace tunnel (in its own process), takes developer screenshots (DVT) and re-encodes them
+  to H.264 with PyAV. A few fps, about half a second behind. It never opens a socket and does not reset the USB link.
+  See `docs/windows-ios-video.md`.
 - **The HID worker:** `ios/hidworker.py`, one child process of the bridge per iPhone. pymobiledevice3 allows only one userspace
   tunnel per process, so each iPhone's tunnel, HID and pasteboard sessions live in their own worker.
   - It talks to the bridge over stdin/stdout pipes only (JSON lines) and opens no ports.

@@ -82,7 +82,9 @@ av==19.1.0 \
     --hash=sha256:dbd2f029659b1fa64ca56f4b6202829d344e9fd30714c6f1006013ae45f46685 \
     --hash=sha256:e4fb20a760c25339253716d4b5e726bbd5a6d0738116a97cc944378f42086940 \
     --hash=sha256:e92c78db0059ae11956c4f54c9e6109e382c848c3989eec648988a36159881c5
-    # via pymobiledevice3
+    # via
+    #   -r requirements.in
+    #   pymobiledevice3
 backports-zstd==1.9.0 \
     --hash=sha256:00fce7acbe9c9a7a9548367e93a3f6ba14d400ef2bbe634d81ccda30e0297105 \
     --hash=sha256:05b68323d448d3882b6a45904de011f41e0484b4dee9d897efbd106a29961c3e \

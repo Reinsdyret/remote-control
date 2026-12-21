@@ -45,14 +45,18 @@ let changed = 0;
 for (const p of patches) {
     const f = path.join(app, p.file);
     const src = fs.readFileSync(f, 'utf8');
-    const nFrom = src.split(p.from).length - 1;
-    const nTo = src.split(p.to).length - 1;
+    // Windows-kloner kan ha CRLF (git core.autocrlf): bruk filens linjeskift i mønstrene
+    const eol = (t) => (src.includes('\r\n') ? t.replace(/\r?\n/g, '\r\n') : t);
+    const from = eol(p.from);
+    const to = eol(p.to);
+    const nFrom = src.split(from).length - 1;
+    const nTo = src.split(to).length - 1;
     if (nTo === 1 && nFrom === 0) continue; // allerede patchet
     if (nFrom !== 1 || nTo !== 0) {
         console.error(`patch-latency: FEIL i ${p.file}: fant originalkoden ${nFrom} ganger (forventet 1). Koden har endret seg.`);
         process.exit(1);
     }
-    fs.writeFileSync(f, src.replace(p.from, p.to));
+    fs.writeFileSync(f, src.replace(from, () => to));
     changed++;
 }
 console.log(changed ? `patch-latency: OK (${changed} filer endret)` : 'patch-latency: allerede patchet');

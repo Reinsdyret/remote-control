@@ -42,7 +42,7 @@ fi
 echo "Commit: $(git -C "$APP_DIR" rev-parse HEAD)" | tee "$DIR/logs/installed-version.txt"
 
 echo "== 4/7 Patcher: lytt kun på 127.0.0.1, naturlig scrolling, lavere forsinkelse =="
-"$DIR/scripts/patch-bind.sh" "$APP_DIR"
+"$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-bind.mjs" "$APP_DIR"
 "$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-scroll.mjs" "$APP_DIR"
 "$(nvm which "$NODE_VERSION")" "$DIR/scripts/patch-latency.mjs" "$APP_DIR"
 

@@ -173,7 +173,7 @@ The only thing missing is "show all controls", which is the Android app's own to
 
 ## Security notes
 
-- The app is patched to listen on `127.0.0.1` only (`scripts/patch-bind.sh`). `./setup.sh` aborts if an upstream update changes the code so the patch no longer applies.
+- The app is patched to listen on `127.0.0.1` only (`scripts/patch-bind.mjs`). `./setup.sh` aborts if an upstream update changes the code so the patch no longer applies.
 - **Behind any local proxy, every request looks like it comes from the machine itself.** ws-scrcpy-web treats such requests as trusted local admin. That is why this project:
   - refuses to start remote mode unless login is required
   - blocks the app's local-only admin endpoints (shutdown, service install, self-update, dependency download, local TLS, embed) in the proxy
@@ -211,7 +211,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | `panel/` | the panel UI (plain HTML/CSS/JS, no build step) |
 | `ios/` | the iPhone bridge (video and control over USB, 127.0.0.1 only). `ios/PROTOCOL.md` describes it |
 | `proxy/access-log-proxy.mjs` | loopback proxy: access log, alerts, endpoint blocklist, serves the panel and its device list |
-| `scripts/patch-bind.sh`, `scripts/patch-scroll.mjs`, `scripts/patch-latency.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling; draw newest frame + no Nagle toward scrcpy) |
+| `scripts/patch-bind.mjs`, `scripts/patch-scroll.mjs`, `scripts/patch-latency.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling; draw newest frame + no Nagle toward scrcpy) |
 | `scripts/test-instance.sh` | disposable local dev instance |
 | `policy/tailscale-policy.hujson` | Tailscale access rules template |
 | `docs/screenshots/` | README screenshots (demo mode) |

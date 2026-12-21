@@ -81,7 +81,9 @@ function notify(msg) {
     if (process.platform === 'darwin') {
         execFile('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "remote-control" sound name "Basso"`], () => {});
     } else if (process.platform === 'win32') {
-        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        // Full sti: aldri en powershell.exe fra arbeidsmappen eller PATH
+        const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        execFile(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
             '-EncodedCommand', Buffer.from(WIN_TOAST, 'utf16le').toString('base64')],
         { env: { ...process.env, RC_ALERT_MSG: msg }, windowsHide: true, timeout: 15000 }, () => {});
     }
@@ -152,8 +154,11 @@ function servePanel(req, res) {
 const BACK_BUTTON = '<a href="/panel/" style="position:fixed;left:16px;bottom:16px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;background:#5b8cff;color:#fff;padding:10px 16px;border-radius:999px;font:600 14px system-ui,-apple-system,sans-serif;text-decoration:none;box-shadow:0 8px 24px rgba(0,0,0,.45)">&larr; Tilbake til panelet</a>';
 
 // ---- Enhetsliste til panelet (adb direkte; samme adb som appen bruker) ----
-// ADB overstyrer. Ellers: Homebrew-adb på macOS, adb fra PATH andre steder (Windows-oppsettet legger platform-tools der).
-const ADB = process.env.ADB || (process.platform === 'darwin' ? '/opt/homebrew/bin/adb' : 'adb');
+// ADB overstyrer. Ellers: Homebrew-adb på macOS, adb fra PATH på Linux. På Windows må ADB være en full sti
+// (start.ps1 setter den): et bart «adb» kunne blitt hentet fra arbeidsmappen eller PATH.
+const ADB = process.env.ADB || (process.platform === 'darwin' ? '/opt/homebrew/bin/adb' : process.platform === 'win32' ? '' : 'adb');
+const ADB_OK = process.platform !== 'win32' || path.win32.isAbsolute(ADB) && /^([a-z]:\\|\\\\)/i.test(ADB);
+if (!ADB_OK) console.error(`access-log-proxy: ADB må være en full sti på Windows (er «${ADB}»); Android-mobiler blir ikke vist i panelet`);
 const UDID_OK = /^[\w.:-]{1,64}$/;
 const propCache = new Map();
 let devCache = { t: 0, data: null, pending: null };
@@ -163,6 +168,7 @@ function adb(args, timeout = 5000) {
 }
 
 async function listDevices() {
+    if (!ADB_OK) return [];
     if (devCache.data && Date.now() - devCache.t < 1500) return devCache.data;
     if (devCache.pending) return devCache.pending;
     devCache.pending = (async () => {

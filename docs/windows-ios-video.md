@@ -91,6 +91,15 @@ or a lower resolution.
     colorama. Install with `uv pip sync --require-hashes ios\requirements-windows.txt`.
 - **Testing on the Mac:** `IOS_VIDEO_BACKEND=screenshot` runs the Windows path on the Mac. The Mac lock file leaves PyAV out (Windows only), so first run `uv pip install --python ios/.venv/bin/python av==19.1.0` in a test environment.
 
+## Known residual risk: UDP sockets on loopback (not patched)
+
+Windows has no AF_UNIX datagram socketpair, so pymobiledevice3 builds the userspace tunnel's internal datagram pipe from a
+connected pair of **UDP sockets on 127.0.0.1**, and `socket.socketpair()` briefly **listens on 127.0.0.1** while pairing.
+This happens in the HID worker and in this helper, per iPhone. Other local accounts can reach these sockets: a hostile
+local user could try to race the socketpair or send datagrams into the tunnel. We do not patch pymobiledevice3 for this.
+It is accepted only because the Windows setup **requires a single-user PC** (README, "Windows: security"), where the only
+local programs are your own. Don't run this on a PC that other people log in to.
+
 ## Must be verified on a real Windows PC
 
 1. `uv pip sync --require-hashes ios\requirements-windows.txt` succeeds, and `python -c "import av; av.codec.Codec('libx264','w')"`

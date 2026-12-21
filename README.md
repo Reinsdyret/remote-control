@@ -77,7 +77,7 @@ The first time, set up a login. Remote mode refuses to start without one.
 
 | Command | What it does |
 |---|---|
-| `./setup.sh` | Installs and builds. Safe to re-run. To update ws-scrcpy-web, read its changelog, change `WSW_VERSION` in `config.env` and re-run |
+| `./setup.sh` | Installs and builds. Safe to re-run. To update ws-scrcpy-web, read its changelog, change `WSW_VERSION` in `config.env` and the pinned tag and commit (`WSW_PINNED_VERSION`/`WSW_PINNED_COMMIT` in `scripts/common.sh` and `scripts/common.ps1`), then re-run. Setup refuses a clone whose commit differs from the pin |
 | `./start.sh` | Starts the app, proxy and Tailscale, then prints the URL to open |
 | `./start.sh --local` | Starts without Tailscale (local use and first-time setup) |
 | `./stop.sh` | Stops everything and verifies nothing is left running or listening |
@@ -177,14 +177,15 @@ Windows has its own scripts that do the same as the `.sh` ones: `setup.ps1`, `st
 
 **Install and first run** (as your normal user, not as administrator):
 
+0. **Use a single-user PC.** See [Windows: security](#windows-security) below. Other accounts on the same PC can reach things this setup cannot lock down.
 1. Download or clone the repository to a folder without `"` or `%` in its path, e.g. `C:\Users\<you>\remote-control`.
-2. Double-click `setup.cmd`. It installs everything **for your user only**, into the repository's `tools\` folder:
-   - Node `NODE_VERSION`, from nodejs.org, checked against the published SHA-256
+2. Double-click `setup.cmd`. If anyone other than you, SYSTEM and Administrators can write to the repository folder, setup first locks it (`icacls <folder> /inheritance:r /grant:r <you>:(OI)(CI)F SYSTEM:(OI)(CI)F Administrators:(OI)(CI)F`). `start.cmd` checks this again and refuses to start if the folder or anything directly in it is writable by others. Then setup installs everything **for your user only**, into the repository's `tools\` folder:
+   - Node `NODE_VERSION`, from nodejs.org, checked against a SHA-256 pinned in `scripts\common.ps1` (not fetched at setup time)
    - Android platform-tools (adb), pinned version from dl.google.com, checked by SHA-256 and SHA-1 plus Google's Authenticode signature
    - uv, pinned version from GitHub, checked by SHA-256
    - Python 3.12, installed by uv with no PATH or registry changes
 
-   Only git is installed outside the folder, with `winget --scope user`, and only if it is missing. Everything setup installs is recorded in `state\installed.json`. Then setup builds ws-scrcpy-web, the same way `setup.sh` does.
+   Only git is installed outside the folder, with `winget --scope user`, and only if it is missing. Everything setup installs is recorded in `state\installed.json`. Then setup builds ws-scrcpy-web, the same way `setup.sh` does, from the pinned commit (it refuses a clone whose commit differs).
 3. Run `start.cmd --local` and open http://127.0.0.1:8080. Set up a login as described in [Quick start](#quick-start-local-only).
 4. For remote access, see the Tailscale steps below, then run `start.cmd`.
 
@@ -196,14 +197,25 @@ Windows has its own scripts that do the same as the `.sh` ones: `setup.ps1`, `st
   - It refuses to start if Funnel is on, or if HTTPS port 443 is already served by something else.
   - It refuses to start if the machine's tailnet name differs from `TS_HOSTNAME` in `config.env`. The name goes into a public certificate log, so the Windows computer name (often your own name) must not end up there by accident. Rename the machine in the admin console, or run `tailscale set --hostname=phone-host`.
 - `stop.cmd` removes only that one serve handler (`tailscale serve --https=443 off`). It does not log out of Tailscale or touch the rest of your Tailscale setup.
+- **`tailscale serve --bg` is stored by the Tailscale system service and survives reboots and closing the window.** It stays on until `stop.cmd` turns it off. Always run `stop.cmd` when you are done. If the PC restarts while it is on, the handler still points at `127.0.0.1:8080` with nothing of ours listening; `status.cmd` warns about this (`!!! tailscale serve ... er fortsatt på`).
+- `start.cmd` warns (but continues) if your tailnet has machines owned by other users (a shared or work tailnet), and if `tailscale serve` already has configuration it did not create.
 - Unlike on Mac, the `.ts.net` URL also opens on the host itself, because Tailscale for Windows is not in userspace mode.
 
 **What runs, and how it stops:**
 - `start.cmd` starts each process hidden, tracks it with a PID file in `run\` and writes logs to `logs\`. All listeners are on `127.0.0.1`. It aborts if any of the ports listens on anything else.
-- The iOS bridge listens on `127.0.0.1:IOS_PORT`. It accepts only requests that carry a random token from `run\ios\bridge.token`. That file is created at each start, readable only by your user, and deleted by `stop.cmd`.
+- Before starting anything, `start.cmd` refuses to continue if anything at all already listens on `APP_PORT`, `LOG_PORT` or `IOS_PORT`. After starting each service it checks that the listener on its port is the process it started (or a child of it), before it sends anything there or turns on `tailscale serve`. If not, it stops everything and deletes the token.
+- The iOS bridge listens on `127.0.0.1:IOS_PORT`. Each request must carry a single-use signature made with a random token from `run\ios\bridge.token` (HMAC over time, nonce, method and path; see `ios/PROTOCOL.md`). The token itself is never sent. The file is created new at each start with an access list for your user only, checked by both `start.cmd` and the bridge, and deleted by `stop.cmd`.
 - The computer is kept awake while the app runs. A small PowerShell process calls `SetThreadExecutionState` for this; power settings are not changed. The process is stopped with the app.
-- `stop.cmd` stops the tracked processes and their child processes (`taskkill /T /F`), plus any process whose command line points into this repository's `app\`, `proxy\` or `ios\`.
+- `stop.cmd` stops the tracked processes and their child processes (`taskkill /T /F`), plus leftovers it recognises exactly: `node.exe` running this repository's `app\ws-scrcpy-web\dist\index.js` or `proxy\access-log-proxy.mjs`, and `python.exe` running its `ios\bridge.py`, `ios\hidworker.py` or `ios\shotcap.py` (full paths). Nothing else, so an editor with a project file open is never touched.
 - No services, scheduled tasks, Run keys or startup items are created. Nothing autostarts.
+
+<a id="windows-security"></a>**Windows: security. The PC must be single-user.** On Windows, the app, the proxy and the iOS bridge listen on TCP ports on `127.0.0.1`, which every account on the PC can reach (macOS uses a private Unix socket for the bridge instead). The bridge is protected by its signed requests, and the app by its login, but some things cannot be protected:
+- **adb** listens on `127.0.0.1:5037` with no authentication. Any local account can use it to control the Android phones.
+- **Apple Mobile Device Service** serves every local account. Another user can talk to a trusted iPhone through it.
+- The iPhone tunnel's internal UDP sockets are on loopback (see `docs/windows-ios-video.md`).
+- The access log and alerts trust the `Tailscale-User-Login` and `X-Forwarded-For` headers. Only `tailscale serve` should set them. That holds only because the proxy (`LOG_PORT`) listens on loopback **and** no other local user can connect to it and send made-up headers.
+
+So use a PC that only you log in to. `start.cmd` warns if it finds other user profiles or other signed-in users.
 
 **Uninstall:** `uninstall.cmd` asks before each step. It removes only what `setup.cmd` added: git (if setup installed it with winget), `tools\`, `ios\.venv`, `%USERPROFILE%\.pymobiledevice3`, and `app\ data\ state\ logs\ run\`. It then checks for leftover services, scheduled tasks and Run keys, and lists the manual steps. Tailscale and Apple Devices are yours, so it leaves them installed.
 
@@ -212,10 +224,12 @@ Windows has its own scripts that do the same as the `.sh` ones: `setup.ps1`, `st
   - Every `.ps1` parses with the PowerShell parser.
   - PSScriptAnalyzer reports no errors.
   - The pure-logic parts pass tests: config parsing, token creation, cmd quoting, netstat parsing, serve-ownership checks, `installed.json`, PID-file checks, and the download hash check against the real platform-tools zip.
+  - The bridge signature (`X-Bridge-Auth`) made by `New-BridgeAuth` is accepted by the bridge's formula, and the process-tree check (`Test-DescendantOf`) rejects reused PIDs (synthetic table).
 - **Not yet verified on real Windows:**
   - setup, start, stop, status and uninstall end to end
   - Windows PowerShell 5.1 behaviour
-  - `icacls` on the token file
+  - the token file's access list (`CreateNew` with a `FileSecurity`; a fresh protected DACL via `SetAccessControl`) and the bridge's pywin32 check
+  - `icacls` locking of the repository folder, and the `Get-NetTCPConnection` / `Win32_Process` listener-ownership check
   - `taskkill` trees and the hidden `cmd.exe` launch
   - `SetThreadExecutionState`
   - `winget --scope user` for Git
@@ -268,7 +282,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | `proxy/access-log-proxy.mjs` | loopback proxy: access log, alerts, endpoint blocklist, serves the panel and its device list |
 | `scripts/patch-bind.mjs`, `scripts/patch-scroll.mjs`, `scripts/patch-latency.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling; draw newest frame + no Nagle toward scrcpy) |
 | `scripts/test-instance.sh` | disposable local dev instance |
-| `tests/` | transport tests without hardware: `node --test tests/` (proxy ↔ bridge token) and `ios/.venv/bin/python -m unittest discover -s tests` (bridge token mode, HID worker) |
+| `tests/` | transport tests without hardware: `node --test tests/` (proxy ↔ bridge signed auth; with `BRIDGE_PYTHON=ios/.venv/bin/python` also against the real bridge) and `ios/.venv/bin/python -m unittest discover -s tests` (bridge signed-auth mode: replay, stale and wrong-path refused; HID worker; capture arguments) |
 | `policy/tailscale-policy.hujson` | Tailscale access rules template |
 | `docs/screenshots/` | README screenshots (demo mode) |
 | `README.no.md` | Norwegian documentation |

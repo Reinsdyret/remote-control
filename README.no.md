@@ -12,7 +12,7 @@ Ingen autostart, ingen åpne porter, ingen Funnel. Alt ligger i denne mappen.
 | `./start.sh --local` | Bare lokalt på Mac-en (oppsett og test), ingen Tailscale |
 | `./stop.sh` | Stopper alt og sjekker at ingenting kjører |
 | `./status.sh` | Prosesser, porter, Tailscale, mobiler, hvem som har koblet til |
-| `./setup.sh` | Installerer og bygger (kjør på nytt etter at du har endret `WSW_VERSION`) |
+| `./setup.sh` | Installerer og bygger (kjør på nytt etter at du har endret `WSW_VERSION` og den festede commiten) |
 | `./uninstall.sh` | Fjerner alt (spør først) |
 
 ## Første gang (i denne rekkefølgen)
@@ -98,22 +98,33 @@ Nullstill sted og personvern.
 
 Windows har egne skript som gjør det samme som `.sh`-skriptene: `setup.ps1`, `start.ps1`, `stop.ps1`, `status.ps1` og `uninstall.ps1`, med felles hjelpere i `scripts\common.ps1`. De virker i Windows PowerShell 5.1 og PowerShell 7. Dobbeltklikk `setup.cmd`, `start.cmd`, `stop.cmd`, `status.cmd` eller `uninstall.cmd`. Disse kjører `powershell -NoProfile -ExecutionPolicy Bypass -File <skript>.ps1`. Bypass gjelder bare den ene prosessen, og PC-ens innstilling endres ikke.
 
+0. **Bruk en PC med bare én bruker** (se «Sikkerhet på Windows» under).
 1. Legg prosjektmappen et sted uten `"` eller `%` i stien. Kjør som vanlig bruker, ikke administrator.
-2. **`setup.cmd`** installerer alt **bare for deg**, i `tools\` i prosjektmappen:
-   - Node, med SHA-256 fra nodejs.org
+2. **`setup.cmd`** låser først prosjektmappen til deg, SYSTEM og Administratorer (icacls) hvis andre kan skrive i den. `start.cmd` sjekker det igjen og nekter å starte ellers. Så installerer setup alt **bare for deg**, i `tools\` i prosjektmappen:
+   - Node, med SHA-256 som står fast i `scripts\common.ps1` (hentes ikke ved oppsett)
    - adb (platform-tools), låst versjon, med SHA-256, SHA-1 og Googles signatur
    - uv, låst versjon, med SHA-256
    - Python 3.12, via uv, uten endringer i PATH eller registeret
 
-   Bare git hentes med `winget --scope user`, og bare hvis det mangler. Alt noteres i `state\installed.json`.
+   Bare git hentes med `winget --scope user`, og bare hvis det mangler. Alt noteres i `state\installed.json`. ws-scrcpy-web hentes på en festet commit; setup stopper hvis klonen har en annen.
 3. **`start.cmd --local`**, og lag innlogging som beskrevet over.
 4. **iPhone:** installer **Apple Devices** fra Microsoft Store (Apples USB-driver). Skriptene sjekker om den finnes, men installerer den aldri selv.
 5. **Tailscale:** installer Tailscale for Windows selv og logg inn fra ikonet ved klokken. Tailscale for Windows finnes bare som en systemtjeneste, så vi kan ikke kjøre en egen tailscaled som vanlig bruker slik som på Mac. Deretter **`start.cmd`**:
    - Den bruker bare `tailscale serve --https=443` mot 127.0.0.1:8080, altså kun i ditt tailnet.
    - Den stopper hvis Funnel er på, hvis port 443 allerede brukes av noe annet i serve, eller hvis maskinnavnet ikke er `TS_HOSTNAME`. Navnet havner i en offentlig sertifikatlogg.
    - `stop.cmd` fjerner bare denne ene serve-regelen og logger ikke ut av Tailscale.
+   - **`tailscale serve --bg` lagres i Tailscale-tjenesten og blir stående, også etter omstart av PC-en, til du kjører `stop.cmd`.** Kjør alltid `stop.cmd` når du er ferdig. `status.cmd` sier fra hvis regelen fortsatt er på mens tjenestene er stoppet.
+   - `start.cmd` advarer (men fortsetter) hvis tailnettet har maskiner som tilhører andre brukere (delt tailnet / jobb), og hvis `tailscale serve` allerede har oppsett som ikke er vårt.
 
-Alt kjører skjult med PID-filer i `run\` og logger i `logs\`, og alle porter lytter bare på 127.0.0.1. iOS-broen krever et tilfeldig token fra `run\ios\bridge.token`, som bare din bruker kan lese, og som slettes av `stop.cmd`. PC-en holdes våken med `SetThreadExecutionState` mens appen kjører, uten endringer i strøminnstillingene. Ingen tjenester, planlagte oppgaver eller Run-nøkler, så ingenting autostarter. `uninstall.cmd` spør før hvert steg og fjerner bare det setup la inn.
+Alt kjører skjult med PID-filer i `run\` og logger i `logs\`, og alle porter lytter bare på 127.0.0.1. `start.cmd` stopper hvis noe allerede lytter på en av portene, og sjekker at det som lytter er prosessen den selv startet før den sender noe dit eller slår på `tailscale serve`. iOS-broen krever en engangssignatur laget med et tilfeldig token fra `run\ios\bridge.token` (selve tokenet sendes aldri). Filen lages ny ved hver start med tilgang bare for din bruker, og slettes av `stop.cmd`. PC-en holdes våken med `SetThreadExecutionState` mens appen kjører, uten endringer i strøminnstillingene. Ingen tjenester, planlagte oppgaver eller Run-nøkler, så ingenting autostarter. `uninstall.cmd` spør før hvert steg og fjerner bare det setup la inn.
+
+**Sikkerhet på Windows: PC-en må ha bare én bruker.** På Windows lytter appen, logg-proxyen og iOS-broen på TCP-porter på 127.0.0.1, som alle kontoer på PC-en kan nå (på Mac bruker broen en privat Unix-socket). Broen er beskyttet med signerte forespørsler og appen med innlogging, men dette kan ikke beskyttes:
+- **adb** lytter på 127.0.0.1:5037 uten passord. Alle lokale kontoer kan bruke den til å styre Android-mobilene.
+- **Apple Mobile Device Service** betjener alle lokale kontoer, så en annen bruker kan nå en iPhone som stoler på PC-en.
+- iPhone-tunnelens interne UDP-sockets ligger på 127.0.0.1 (se `docs/windows-ios-video.md`).
+- Tilgangsloggen og varslene stoler på hodene `Tailscale-User-Login` og `X-Forwarded-For`, som bare `tailscale serve` skal sette. Det holder bare fordi logg-proxyen (`LOG_PORT`) lytter på 127.0.0.1 **og** ingen annen lokal bruker kan koble til og sende oppdiktede hoder.
+
+Bruk derfor en PC bare du logger inn på. `start.cmd` advarer hvis den finner andre brukerprofiler eller andre påloggede brukere.
 
 **Ikke testet på ekte Windows ennå.** Skriptene er sjekket med PowerShell-parseren og PSScriptAnalyzer, og logikken er testet med PowerShell 7 på Mac. Selve kjøringen på Windows er ikke testet: installasjon, start og stopp, PowerShell 5.1, icacls, taskkill, winget, Apple Devices, Tailscale og telefoner. Se README.md, avsnittet «Windows».
 
@@ -122,8 +133,9 @@ Alt kjører skjult med PID-filer i `run\` og logger i `logs\`, og alle porter ly
   (det ville gitt autostart), **oppdatere appen**, **oppdatere adb/Node** (appen ville lastet ned
   Linux-versjoner), **lokal HTTPS** (den installerer mkcert og et rotsertifikat; Tailscale gir
   allerede HTTPS) og **restart av serveren**. Velkomstveiviseren er slått av i `start.sh`.
-- Ikke bruk appens egen oppdaterer. Oppdater ved å endre `WSW_VERSION` i `config.env` og
-  kjøre `./setup.sh`. Den avbryter hvis patchen som låser appen til 127.0.0.1 ikke lenger passer.
+- Ikke bruk appens egen oppdaterer. Oppdater ved å endre `WSW_VERSION` i `config.env` og den
+  festede taggen og commiten (`WSW_PINNED_VERSION`/`WSW_PINNED_COMMIT` i `scripts/common.sh` og
+  `scripts/common.ps1`), og kjøre `./setup.sh`. Den avbryter hvis patchen som låser appen til 127.0.0.1 ikke lenger passer.
 - Appen skriver ved oppstart at den kan nås på `http://192.168.x.x:8000`. Det stemmer ikke:
   den lytter bare på 127.0.0.1 (se `./status.sh`).
 - Fjern-terminalen (adb shell i nettleseren) er av med vilje. Filbrowseren kan ikke slås av.

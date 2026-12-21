@@ -239,6 +239,22 @@ So use a PC that only you log in to. `start.cmd` warns if it finds other user pr
 
   Please report what you find.
 
+### Testing on Windows (for testers)
+
+The Windows version has never run on a real Windows PC. Thank you for trying it.
+
+1. Use 64-bit Windows 10 or 11 with only one user account.
+2. In PowerShell, from your user folder:
+   `cd $env:USERPROFILE; git clone -b feat/windows https://github.com/Reinsdyret/remote-control.git`
+3. For iPhone: install **Apple Devices** from the Microsoft Store. The iPhone needs iOS 17.4 or newer.
+4. Double-click `setup.cmd`, then `start.cmd --local` (from a terminal: `.\start.cmd --local`). Open `http://127.0.0.1:8080/panel/` and log in.
+5. Optional: with Tailscale installed and logged in, set `EXPECTED_LOGIN` in `config.env` to your own Tailscale login and run `start.cmd`.
+6. Work through [docs/windows-test-checklist.md](docs/windows-test-checklist.md). Finish with `stop.cmd`.
+
+To report a problem, open an issue with the console output and the error lines from `logs\`. Don't attach whole log files: they contain your Tailscale login and IP addresses.
+
+Expect iPhone video at about 5 frames a second on Windows. That is a known limit, not a bug.
+
 ## Security notes
 
 - The app is patched to listen on `127.0.0.1` only (`scripts/patch-bind.mjs`). `./setup.sh` aborts if an upstream update changes the code so the patch no longer applies.

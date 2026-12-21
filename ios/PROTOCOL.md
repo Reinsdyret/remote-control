@@ -5,8 +5,16 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
 ## Processes
 
 - **The bridge:** `ios/bridge.py`, one process for all iPhones, run with `ios/.venv/bin/python`.
-  - It listens on a **Unix socket `run/ios/bridge.sock`** in a 0700 folder (`start.sh` passes `--uds`); no network port. `--port` (127.0.0.1) exists for development and `--mock` only. Every request carrying an `Origin` header, or a Host other than localhost/127.0.0.1, is refused (DNS-rebinding / cross-site guard). WebSocket messages are capped at 64 KiB.
-  - `start.sh` starts it, `stop.sh` stops it, and `status.sh` shows it.
+  - **macOS:** it listens on a **Unix socket `run/ios/bridge.sock`** in a 0700 folder (socket 0600; `start.sh` passes `--uds`); no network port.
+  - **Windows** (uvicorn can't serve AF_UNIX there): `--host 127.0.0.1 --port $IOS_PORT --token-file run\ios\bridge.token`.
+    The token file (64 hex chars, owner-only ACL) is written by the start script. Every HTTP request and WebSocket upgrade must
+    carry `X-Bridge-Token` equal to it (constant-time compare), otherwise HTTP 401 (close code 4401 if the server can't send a
+    status on the upgrade). The bridge refuses to start without a token file of at least 32 characters, refuses any `--host`
+    other than 127.0.0.1, and refuses `--uds`. Token mode works on macOS too (tests), but macOS stays on the socket.
+  - TCP without a token is allowed only with `--mock` (development).
+  - Every request carrying an `Origin` header, or a Host other than localhost/127.0.0.1, is refused with 403 (DNS-rebinding /
+    cross-site guard), token or not. WebSocket messages are capped at 64 KiB.
+  - `start.sh` (`start.ps1` on Windows) starts it, `stop.sh` stops it, and `status.sh` shows it.
   - `--mock` runs it with no hardware: two fake iPhones (one ready, one "locked"; see `ios/mock.py`), looped fixture video, and control actions logged to stdout.
 - **The capture helper:** `ios/bin/ioscap`, compiled by `setup.sh` from `ios/capture/*.swift` with CLT `swiftc`. The video
   module starts one per iPhone, only while someone is watching it.
@@ -17,12 +25,22 @@ Shared contract between the iOS bridge (`ios/`), the access-log proxy and the pa
   tunnel per process, so each iPhone's tunnel, HID and pasteboard sessions live in their own worker.
   - It talks to the bridge over stdin/stdout pipes only (JSON lines) and opens no ports.
   - It exits when the tunnel dies, on stdin EOF (the bridge is gone) and on SIGTERM. `stop.sh` also kills anything matching `$DIR/ios/`.
+  - Windows: no SIGTERM; the bridge ends it with TerminateProcess (`proc.kill()`) or stdin EOF. It runs a SelectorEventLoop
+    (as pymobiledevice3's CLI does there) and reads stdin in a thread. It's started without a console window.
 - **No other listeners.** The pymobiledevice3 userspace tunnels run in the bridge's per-device child processes (pipes only) and
-  open no ports.
+  open no ports. (On Windows, which has no AF_UNIX datagram socketpair, pymobiledevice3 uses a connected pair of UDP sockets on
+  127.0.0.1 inside each worker, and `socket.socketpair()` briefly listens on 127.0.0.1 while it pairs. Loopback only.)
+- **Windows prerequisites.** usbmuxd is Apple Mobile Device Service, which comes with Apple's "Apple Devices" app (Microsoft
+  Store) or iTunes; pairing records live in that service. No admin rights are needed at run time: the userspace tunnel replaces the
+  TUN interface (the part of `pymobiledevice3 remote start-tunnel` that requires admin), and the DDI download/mount goes through
+  the service as a normal user. UNVERIFIED on a real Windows PC.
 
 ## Bridge HTTP API (Unix socket, reached only through the proxy)
 
-`GET /devices` → `{"list": [Device, ...]}`
+`GET /devices` → `{"list": [Device, ...], "status": null | {"state": "no-usbmuxd", "message": "…"}}`
+
+`status` is set while no iPhone can be seen at all because usbmuxd can't be reached. On Windows the message (Norwegian) says
+whether Apple Mobile Device Service is missing (install "Apple Devices"/iTunes) or installed but not answering.
 
 ```jsonc
 {
@@ -100,3 +118,7 @@ Replies (text): `{"t":"status","state":"ready"|"reconnecting"|"error","message":
   each **requires `isSignedIn(req)` and returns 401 otherwise**. Each is access-logged like the Android streams: `ws: true`,
   `action: "stream"` for video, `action: "control"` for control, the udid, `platform: "ios"`, and ws-start / ws-slutt events.
 - If the bridge is down, the iOS part of the list is just empty and Android keeps working.
+- The bridge's `status.message` is passed to the panel as `iosStatus: {message}` (or `null`) next to `list`.
+- Transport: `IOS_SOCK` (macOS). Or `IOS_PORT` + `IOS_TOKEN_FILE` (Windows): the token is read once at start and sent as
+  `X-Bridge-Token` on `/devices` and on the `/ios/video` and `/ios/control` upgrades. It is never sent to the browser, and the
+  browser's own headers are never forwarded (only the WebSocket handshake headers are).

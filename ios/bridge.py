@@ -1,6 +1,11 @@
-"""iOS bridge: one process for all USB-attached iPhones, 127.0.0.1 only. See PROTOCOL.md.
+r"""iOS bridge: one process for all USB-attached iPhones, 127.0.0.1 only. See PROTOCOL.md.
 
-Run:  ios/.venv/bin/python ios/bridge.py [--mock] [--port 8010]
+Run:  ios/.venv/bin/python ios/bridge.py --uds run/ios/bridge.sock                        (macOS, start.sh)
+      ios\.venv\Scripts\python.exe ios\bridge.py --port 8010 --token-file run\ios\bridge.token   (Windows)
+      ios/.venv/bin/python ios/bridge.py --mock [--port 8010]                               (development)
+
+- Transport: a Unix socket in a 0700 folder on macOS. On Windows (uvicorn can't serve AF_UNIX there) TCP on
+  127.0.0.1 only, and every request must carry `X-Bridge-Token` equal to the token file's contents.
 
 - Discovery: usbmux + lockdown every 2 s (name, model, iOS version, screen size, pairing, Developer Mode,
   DDI). States and Norwegian messages per PROTOCOL.md. The DDI is mounted automatically; Developer Mode is
@@ -12,9 +17,9 @@ Run:  ios/.venv/bin/python ios/bridge.py [--mock] [--port 8010]
 """
 import argparse
 import asyncio
+import hmac
 import logging
 import os
-import signal
 import sys
 import threading
 import time
@@ -36,18 +41,28 @@ POLL = 2.0              # usbmux poll interval
 PROBE_READY = 30.0      # re-check a ready phone this often
 PROBE_TIMEOUT = 15.0
 GONE_GRACE = 15.0       # keep listing a phone this long after it vanished (USB resets take ~1-3 s)
+WINDOWS = sys.platform == "win32"
+HOST_NAME = "PC-en" if WINDOWS else "Mac-en"
+TOKEN_HEADER = "x-bridge-token"
+TOKEN_MIN_LEN = 32
 
 MSG = {
     "starting": "Kobler til iPhonen …",
     "unpaired": "Lås opp iPhonen og trykk «Stol på»",
     "denied": "iPhonen svarte «Ikke stol på». Koble kabelen fra og til igjen, lås opp og trykk «Stol på».",
-    "locked-pair": "Lås opp iPhonen, så spør den om du vil stole på Mac-en",
+    "locked-pair": f"Lås opp iPhonen, så spør den om du vil stole på {HOST_NAME}",
     "locked": "Lås opp iPhonen (koden kreves etter omstart)",
     "no-devmode": ("Utviklermodus er av. På iPhonen: Innstillinger → Personvern og sikkerhet → Utviklermodus → "
                    "slå på og velg «Start på nytt». Lås opp etter omstarten og trykk «Slå på»."),
     "no-ddi": "Klargjør utviklerverktøy på iPhonen (lastes ned første gang, krever internett) …",
     "old-ios": "iOS {v} er for gammel for fjernstyring. Oppdater iPhonen til iOS 17.4 eller nyere.",
     "error": "Feil mot iPhonen: {e}",
+    # No usbmuxd = no iPhones at all; shown above the device list (GET /devices "status").
+    "no-amds": ("iPhone-støtte mangler i Windows: installer «Apple-enheter» (Apple Devices) fra Microsoft Store "
+                "(eller iTunes), åpne den én gang og koble iPhonen til på nytt."),
+    "amds-down": ("Apple Mobile Device Service svarer ikke. Åpne «Apple-enheter» (eller iTunes) én gang, eller "
+                  "start PC-en på nytt."),
+    "no-usbmuxd": "Får ikke kontakt med usbmuxd (iPhone-tjenesten i systemet): {e}",
 }
 
 
@@ -241,6 +256,19 @@ class Device:
             self.ddi_task = None
 
 
+def usbmux_problem(e: BaseException) -> str:
+    """Norwegian explanation of why usbmuxd can't be reached. On Windows usbmuxd is Apple Mobile Device
+    Service, which only comes with Apple's "Apple Devices" app (Microsoft Store) or iTunes."""
+    if WINDOWS:
+        try:
+            from pymobiledevice3.osu.os_utils import get_os_utils
+            daemon = get_os_utils().usbmux_daemon()
+        except Exception:
+            daemon = None
+        return MSG["amds-down"] if daemon is not None else MSG["no-amds"]
+    return MSG["no-usbmuxd"].format(e=_short(e))
+
+
 class Bridge:
     def __init__(self, mock: bool):
         self.mock = mock
@@ -248,6 +276,7 @@ class Bridge:
         self._task: asyncio.Task | None = None
         self._probes: set[asyncio.Task] = set()
         self._mux_error = None
+        self.status = None  # {"state", "message"} while no iPhone can be seen at all (usbmuxd missing/down)
 
     def listed(self) -> list:
         return [d for d in self.devices.values() if d.visible]
@@ -291,9 +320,11 @@ class Bridge:
             if self._mux_error:
                 log.info("usbmuxd reachable again")
             self._mux_error = None
+            self.status = None
         except Exception as e:
             if self._mux_error is None:
                 log.warning("usbmuxd: %s", _short(e))
+                self.status = {"state": "no-usbmuxd", "message": usbmux_problem(e)}
             self._mux_error = e
             mux = []
         seen = {}
@@ -348,7 +379,7 @@ def make_app(mock: bool) -> FastAPI:
 
     @app.get("/devices")
     async def list_devices():
-        return {"list": [d.info for d in bridge.listed()]}
+        return {"list": [d.info for d in bridge.listed()], "status": bridge.status}
 
     @app.websocket("/video")
     async def video_route(ws: WebSocket, udid: str):
@@ -372,11 +403,16 @@ def make_app(mock: bool) -> FastAPI:
 class LocalOnly:
     """ASGI guard: the bridge is only for the proxy. Browsers always send Origin on WebSockets (and on
     cross-site fetches); the proxy never forwards it. A Host other than loopback means DNS rebinding.
-    Either way: refuse, before any route runs."""
+    Either way: refuse, before any route runs.
+
+    With a token (TCP mode, Windows): every request and WebSocket upgrade must also carry X-Bridge-Token
+    equal to it (constant-time compare), else 401 / close 4401. A TCP port on 127.0.0.1 is reachable by
+    every local user and program; the token (in a file only the owner can read) is what keeps them out."""
     ALLOWED_HOSTS = {"127.0.0.1", "localhost", "ios-bridge"}
 
-    def __init__(self, app):
+    def __init__(self, app, token: str | None = None):
         self.app = app
+        self.token = token.encode() if token else None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in ("http", "websocket"):
@@ -385,14 +421,29 @@ class LocalOnly:
             if "origin" in headers or (host and host not in self.ALLOWED_HOSTS):
                 log.warning("refused %s %s (host=%r origin=%r)", scope["type"], scope.get("path"),
                             headers.get("host"), headers.get("origin"))
-                if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 4403})
-                else:
-                    await send({"type": "http.response.start", "status": 403,
-                                "headers": [(b"content-type", b"text/plain")]})
-                    await send({"type": "http.response.body", "body": b"forbidden\n"})
-                return
+                return await self._refuse(scope, send, 403, 4403, b"forbidden\n")
+            if self.token is not None:
+                got = headers.get(TOKEN_HEADER, "").encode("latin-1")
+                if not hmac.compare_digest(got, self.token):
+                    log.warning("refused %s %s (%s bridge token)", scope["type"], scope.get("path"),
+                                "wrong" if got else "no")
+                    return await self._refuse(scope, send, 401, 4401, b"unauthorized\n")
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _refuse(scope, send, status: int, ws_code: int, body: bytes) -> None:
+        if scope["type"] == "websocket":
+            if "websocket.http.response" in scope.get("extensions", {}):
+                # A real HTTP status on the upgrade (a close before accept would always read as 403).
+                await send({"type": "websocket.http.response.start", "status": status,
+                            "headers": [(b"content-type", b"text/plain")]})
+                await send({"type": "websocket.http.response.body", "body": body})
+            else:
+                await send({"type": "websocket.close", "code": ws_code})
+        else:
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"content-type", b"text/plain")]})
+            await send({"type": "http.response.body", "body": body})
 
 
 class _Server(uvicorn.Server):
@@ -410,17 +461,43 @@ class _Server(uvicorn.Server):
         super().handle_exit(sig, frame)
 
 
+def read_token(path: str) -> str:
+    """The shared secret the proxy must send as X-Bridge-Token. Refuses a missing, short or (POSIX)
+    group/world-readable file. On Windows the start script gives the file an owner-only ACL."""
+    try:
+        if not WINDOWS:
+            st = os.stat(path)
+            if st.st_mode & 0o077 or st.st_uid != os.getuid():
+                raise SystemExit(f"iOS-broen: {path} må eies av deg og ha rettigheter 0600")
+        with open(path, encoding="ascii") as f:
+            token = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit(f"iOS-broen: fant ikke nøkkelfilen {path} ({e.__class__.__name__})") from None
+    if len(token) < TOKEN_MIN_LEN or any(c.isspace() for c in token):
+        raise SystemExit(f"iOS-broen: nøkkelfilen {path} er ugyldig (minst {TOKEN_MIN_LEN} tegn)")
+    return token
+
+
 def main():
     ap = argparse.ArgumentParser(description="iOS bridge (127.0.0.1 only)")
     ap.add_argument("--mock", action="store_true", help="fake iPhones, no hardware")
+    ap.add_argument("--host", default="127.0.0.1", help="TCP mode: must be 127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("IOS_PORT", "8010")),
-                    help="TCP port on 127.0.0.1 (development/mock only; start.sh uses --uds)")
+                    help="TCP port on 127.0.0.1 (Windows, and development/mock; start.sh on macOS uses --uds)")
+    ap.add_argument("--token-file", help="TCP mode: require X-Bridge-Token equal to this file's contents")
     ap.add_argument("--uds", help="listen on this Unix socket instead of TCP (its folder must be 0700)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("pymobiledevice3").setLevel(logging.WARNING)
+    if a.host != "127.0.0.1":
+        raise SystemExit("iOS-broen: lytter bare på 127.0.0.1")
+    token = None
     listen = {"host": "127.0.0.1", "port": a.port}
     if a.uds:
+        if WINDOWS:
+            raise SystemExit("iOS-broen: --uds virker ikke på Windows; bruk --port og --token-file")
+        if a.token_file:
+            raise SystemExit("iOS-broen: --uds og --token-file kan ikke brukes sammen")
         d = os.path.dirname(os.path.abspath(a.uds))
         st = os.stat(d)
         if st.st_mode & 0o077 or st.st_uid != os.getuid():
@@ -428,7 +505,12 @@ def main():
         if os.path.exists(a.uds):
             os.unlink(a.uds)
         listen = {"uds": a.uds}
-    cfg = uvicorn.Config(LocalOnly(make_app(a.mock)), ws="wsproto", log_level="warning", access_log=False,
+    elif a.token_file:
+        token = read_token(a.token_file)
+    elif not a.mock:
+        # A bare TCP port would let any local program drive the iPhones.
+        raise SystemExit("iOS-broen: TCP krever --token-file (eller --uds på macOS)")
+    cfg = uvicorn.Config(LocalOnly(make_app(a.mock), token), ws="wsproto", log_level="warning", access_log=False,
                          timeout_graceful_shutdown=2, lifespan="on", ws_max_size=64 * 1024, **listen)
     _Server(cfg).run()
 

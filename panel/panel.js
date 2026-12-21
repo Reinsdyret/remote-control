@@ -36,6 +36,7 @@
         trackerOnline: false,
         restored: false,
         viewer: null,         // mobil: entry som vises i fullskjerm
+        iosNotice: null,      // hvorfor ingen iPhoner kan vises (f.eks. Apple-tjenesten mangler på Windows)
     };
 
     // ---------- små hjelpere ----------
@@ -190,13 +191,15 @@
             const r = await fetch("/panel/api/devices", { credentials: "same-origin", cache: "no-store" });
             if (r.status === 401) return showLogin();
             if (!r.ok) throw new Error(String(r.status));
-            const { list } = await r.json();
+            const { list, iosStatus } = await r.json();
             if (!state.trackerOnline) { state.trackerOnline = true; renderTop(); }
-            const json = JSON.stringify(list);
+            const iosNotice = (iosStatus && typeof iosStatus.message === 'string' && iosStatus.message) || null;
+            const json = JSON.stringify([list, iosNotice]);
             if (json !== lastListJson) {
                 lastListJson = json;
                 state.devices.clear();
                 for (const d of list) state.devices.set(d.udid, d);
+                state.iosNotice = iosNotice;
                 onDevicesChanged();
             }
         } catch {
@@ -1018,6 +1021,7 @@
         if (!ui) return;
         const rows = sortedDevices();
         ui.list.replaceChildren();
+        if (state.iosNotice) ui.list.append(h('li', { class: 'empty-list ios-notice', text: state.iosNotice }));
         if (!rows.length) {
             ui.list.append(h('li', { class: 'empty-list' },
                 state.devices.size ? 'Ingen treff.' : 'Ingen enheter funnet. Koble en mobil til med USB og slå på USB-feilsøking (Android) eller trykk «Stol på» (iPhone).'));

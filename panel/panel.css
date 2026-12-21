@@ -164,6 +164,7 @@ input { font: inherit; }
 .sidebar-foot .btn { flex: 1; }
 
 .empty-list { color: var(--muted); padding: 24px 16px; text-align: center; line-height: 1.6; }
+.empty-list.ios-notice { color: var(--warn); padding: 12px 16px; text-align: left; }
 
 /* ---------- Arbeidsflate med fliser (PC) ---------- */
 .workspace { min-width: 0; min-height: 0; overflow: auto; position: relative; }

@@ -11,6 +11,7 @@ import math
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 
@@ -25,6 +26,9 @@ BACKOFF = [0.5, 1, 2, 4, 8, 15]   # seconds between failed reconnect attempts (c
 GIVE_UP_AFTER = 12                # consecutive failures before a background retry loop stops
 MAX_BACKOFF_WAIT = 3                # get() fails fast if the next attempt is further away than this
 AUTO_RECONNECT_WINDOW = 120       # reconnect in the background if used within this many seconds
+# Windows: no console window per worker. asyncio needs the ProactorEventLoop for child pipes there, which is
+# uvicorn's default on win32.
+SPAWN_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 
 class SessionUnavailable(ConnectionError):
@@ -89,8 +93,8 @@ class _Worker:
         self.state = "dead"
         if self.proc.returncode is None:
             try:
-                self.proc.kill()
-            except ProcessLookupError:
+                self.proc.kill()  # SIGKILL on POSIX, TerminateProcess on Windows
+            except (ProcessLookupError, OSError):
                 pass
 
 
@@ -218,7 +222,8 @@ class Session:
     async def _spawn(self) -> None:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", WORKER, self.udid,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None, limit=1 << 20)
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None, limit=1 << 20,
+            **SPAWN_FLAGS)
         w = _Worker(proc)
         if self._closed or not self._enabled or (self._w is not None and self._w.state != "dead"):
             w.kill()  # raced with drop()/close()
@@ -371,7 +376,7 @@ async def run_mount_worker(udid: str, timeout: float = 330) -> None:
     """iOS 27+: mount the DDI over RSD in a one-shot worker. Raises on failure."""
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", WORKER, udid, "mount",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None)
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=None, **SPAWN_FLAGS)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except BaseException:

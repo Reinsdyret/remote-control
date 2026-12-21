@@ -1,4 +1,7 @@
-# Direct dependencies of the iOS bridge (pinned). Lock: uv pip compile --generate-hashes -p 3.12 ios/requirements.in -o ios/requirements.txt
+# Direct dependencies of the iOS bridge (pinned). Two hash-locked files, regenerate both after a change (in ios/):
+#   macOS:   uv pip compile --generate-hashes --python-version 3.12 --python-platform aarch64-apple-darwin requirements.in -o requirements.txt
+#   Windows: uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-pc-windows-msvc requirements.in -o requirements-windows.txt
+#   (Windows adds pywin32 and av through pymobiledevice3's platform markers.)
 pymobiledevice3==11.78.1   # usbmux/lockdown, userspace iOS 17+ tunnel (no root), DDI mount, CoreDevice HID
 fastapi==0.168.3           # bridge HTTP + WebSocket routes (127.0.0.1 only)
 uvicorn==0.58.0

@@ -19,6 +19,10 @@ is gone), on {"exit"} and on SIGTERM. It is never restarted from here; the bridg
                     {"fatal": "...", "kind": "no-ddi"}     (open failed; the worker exits)
                     {"closed": "..."}                        (tunnel gone; the worker exits)
 
+Windows: the event loop is a SelectorEventLoop (what pymobiledevice3's own CLI uses there), and stdin is
+read by a thread, because neither Windows loop can read an inherited, non-overlapped pipe asynchronously.
+SIGTERM does not exist there; the bridge ends the worker with TerminateProcess (proc.kill()) or stdin EOF.
+
 Mount mode (`hidworker.py UDID mount`): open the tunnel, auto-mount the DDI (iOS 27+ installs it as a
 cryptex, which needs RSD), print {"mounted": true} or {"fatal": ...}, exit.
 """
@@ -28,8 +32,10 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 
+WINDOWS = sys.platform == "win32"
 _out = None  # protocol stream (a dup of the original stdout)
 
 
@@ -64,8 +70,35 @@ def public_coroutines(cls) -> set:
             if not n.startswith("_") and n not in ("connect", "close")}
 
 
+class _ThreadLineReader:
+    """`await readline()` over a blocking stdin read in a daemon thread (Windows). b"" = EOF."""
+    def __init__(self, loop):
+        self._q = asyncio.Queue()
+        stream = sys.stdin.buffer
+
+        def pump():
+            try:
+                for line in iter(stream.readline, b""):
+                    loop.call_soon_threadsafe(self._q.put_nowait, line)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            try:
+                loop.call_soon_threadsafe(self._q.put_nowait, b"")
+            except RuntimeError:  # loop already closed
+                pass
+        threading.Thread(target=pump, name="stdin", daemon=True).start()
+
+    async def readline(self) -> bytes:
+        line = await self._q.get()
+        if not line:
+            self._q.put_nowait(b"")  # EOF stays EOF for later readers
+        return line
+
+
 async def stdin_lines():
     loop = asyncio.get_running_loop()
+    if WINDOWS:
+        return _ThreadLineReader(loop)
     reader = asyncio.StreamReader(limit=1 << 20)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     return reader
@@ -224,14 +257,19 @@ def main():
     global _out
     udid, mode = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "hid")
     # Keep stdout for the protocol; anything a library prints goes to stderr (the bridge log).
-    _out = os.fdopen(os.dup(1), "w", buffering=1)
-    os.dup2(2, 1)
+    # newline="\n": no CRLF on Windows; UTF-8 whatever the console code page is.
+    _out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", newline="\n")
+    try:
+        os.dup2(2, 1)
+    except OSError:  # no stderr at all (a windowless parent without a log): discard library output
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.WARNING, format=f"%(asctime)s hidworker[{udid[-6:]}] %(name)s %(message)s")
-    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    if not WINDOWS:
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C in the terminal goes to the bridge, which stops us
     try:
-        asyncio.run(run(udid, mode))
+        asyncio.run(run(udid, mode), loop_factory=asyncio.SelectorEventLoop if WINDOWS else None)
     except Exception as e:
         try:
             send({"fatal": f"{type(e).__name__}: {e}", "kind": "error"})

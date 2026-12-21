@@ -1,6 +1,6 @@
 // Logg-proxy: 127.0.0.1:LOG_PORT -> 127.0.0.1:APP_PORT (ws-scrcpy-web).
 // - Logger hvem (Tailscale-identitet) som kobler til og når, til logs/access.log (JSON-linjer)
-// - Varsler (logs/alerts.log + macOS-varsel) ved ukjent innlogging/IP
+// - Varsler (logs/alerts.log + skrivebordsvarsel på macOS/Windows) ved ukjent innlogging/IP
 // - Sperrer endepunkter appen bare stoler på fordi trafikken kommer fra 127.0.0.1:
 //   gjennom tailscale serve ser ALL trafikk lokal ut for appen.
 // Ingen avhengigheter utover Node.
@@ -59,7 +59,30 @@ function checkUnusual(entry) {
     const now = Date.now();
     if ((lastNotified.get(key) || 0) + 60_000 < now) {
         lastNotified.set(key, now);
+        notify(msg);
+    }
+}
+
+// Skrivebordsvarsel. Meldingen kan inneholde tekst fra nettet (brukernavn, sti), så den går aldri gjennom et skall:
+// macOS: som AppleScript-streng (JSON-escapet). Windows: via miljøvariabel til et fast PowerShell-skript
+// (-EncodedCommand), så ingenting i meldingen kan tolkes som kode. Andre systemer: bare alerts.log.
+const WIN_TOAST = `
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$n = $t.GetElementsByTagName('text')
+[void]$n.Item(0).AppendChild($t.CreateTextNode('remote-control'))
+[void]$n.Item(1).AppendChild($t.CreateTextNode($env:RC_ALERT_MSG))
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($t))
+`;
+function notify(msg) {
+    if (process.platform === 'darwin') {
         execFile('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "remote-control" sound name "Basso"`], () => {});
+    } else if (process.platform === 'win32') {
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+            '-EncodedCommand', Buffer.from(WIN_TOAST, 'utf16le').toString('base64')],
+        { env: { ...process.env, RC_ALERT_MSG: msg }, windowsHide: true, timeout: 15000 }, () => {});
     }
 }
 
@@ -128,13 +151,14 @@ function servePanel(req, res) {
 const BACK_BUTTON = '<a href="/panel/" style="position:fixed;left:16px;bottom:16px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;background:#5b8cff;color:#fff;padding:10px 16px;border-radius:999px;font:600 14px system-ui,-apple-system,sans-serif;text-decoration:none;box-shadow:0 8px 24px rgba(0,0,0,.45)">&larr; Tilbake til panelet</a>';
 
 // ---- Enhetsliste til panelet (adb direkte; samme adb som appen bruker) ----
-const ADB = process.env.ADB || '/opt/homebrew/bin/adb';
+// ADB overstyrer. Ellers: Homebrew-adb på macOS, adb fra PATH andre steder (Windows-oppsettet legger platform-tools der).
+const ADB = process.env.ADB || (process.platform === 'darwin' ? '/opt/homebrew/bin/adb' : 'adb');
 const UDID_OK = /^[\w.:-]{1,64}$/;
 const propCache = new Map();
 let devCache = { t: 0, data: null, pending: null };
 
 function adb(args, timeout = 5000) {
-    return new Promise((resolve) => execFile(ADB, args, { timeout }, (err, out) => resolve(err ? '' : String(out))));
+    return new Promise((resolve) => execFile(ADB, args, { timeout, windowsHide: true }, (err, out) => resolve(err ? '' : String(out))));
 }
 
 async function listDevices() {
@@ -142,7 +166,7 @@ async function listDevices() {
     if (devCache.pending) return devCache.pending;
     devCache.pending = (async () => {
         const out = await adb(['devices']);
-        const rows = out.split('\n').slice(1).map((l) => l.trim().split(/\s+/)).filter((a) => a.length >= 2 && UDID_OK.test(a[0]));
+        const rows = out.split(/\r?\n/).slice(1).map((l) => l.trim().split(/\s+/)).filter((a) => a.length >= 2 && UDID_OK.test(a[0]));
         const list = [];
         for (const [udid, st] of rows) {
             const d = { udid, state: st };
@@ -150,7 +174,7 @@ async function listDevices() {
                 let p = propCache.get(udid);
                 if (!p) {
                     const o = await adb(['-s', udid, 'shell', 'getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.release; getprop ro.serialno']);
-                    const [man, model, rel, serial] = o.split('\n').map((s) => s.trim());
+                    const [man, model, rel, serial] = o.split(/\r?\n/).map((s) => s.trim());
                     if (model) {
                         p = { 'ro.product.manufacturer': man, 'ro.product.model': model, 'ro.build.version.release': rel, 'ro.serialno': serial || udid };
                         propCache.set(udid, p);
@@ -170,21 +194,46 @@ async function listDevices() {
 }
 
 // ---- iPhones: enhetsliste fra iOS-broen (ios/bridge.py) ----
-// Broen lytter på Unix-socketen IOS_SOCK (start.sh). IOS_PORT (127.0.0.1) brukes bare til utvikling/mock.
+// macOS: broen lytter på Unix-socketen IOS_SOCK (start.sh, mappe 0700).
+// Windows: på 127.0.0.1:IOS_PORT, og krever nøkkelen i IOS_TOKEN_FILE (X-Bridge-Token) på hver forespørsel.
+// Nøkkelen leses én gang her, sendes bare til broen og aldri til nettleseren.
+// Uten noen av delene: 127.0.0.1:IOS_PORT uten nøkkel (bare for `bridge.py --mock` under utvikling).
 // Broen nede = ingen iPhoner i lista; Android virker som før.
 const IOS_SOCK = process.env.IOS_SOCK || '';
 const IOS_PORT = Number(process.env.IOS_PORT || 8010);
+const IOS_TOKEN = (() => {
+    const f = process.env.IOS_TOKEN_FILE;
+    if (IOS_SOCK || !f) return '';
+    try {
+        const t = fs.readFileSync(f, 'ascii').trim();
+        if (t.length >= 32 && /^[\x21-\x7e]+$/.test(t)) return t;
+        console.error(`access-log-proxy: ugyldig nøkkel i ${f}; iPhoner blir ikke vist`);
+    } catch (e) {
+        console.error(`access-log-proxy: fant ikke nøkkelfilen ${f} (${e.code || e.message}); iPhoner blir ikke vist`);
+    }
+    return '';
+})();
 const IOS_STATES = new Set(['device', 'unpaired', 'locked', 'no-devmode', 'no-ddi', 'starting', 'error']);
+let iosStatus = null; // { message } når broen svarer men ikke ser noen iPhoner (f.eks. Apple-tjenesten mangler på Windows)
+
+function iosWhere() {
+    return IOS_SOCK ? { socketPath: IOS_SOCK } : { host: HOST, port: IOS_PORT };
+}
 
 function listIosDevices() {
     return new Promise((resolve) => {
-        const where = IOS_SOCK ? { socketPath: IOS_SOCK } : { host: HOST, port: IOS_PORT };
-        const r = http.get({ ...where, path: '/devices', headers: { host: 'localhost' }, timeout: 1500 }, (up) => {
+        const headers = { host: 'localhost' };
+        if (IOS_TOKEN) headers['x-bridge-token'] = IOS_TOKEN;
+        const r = http.get({ ...iosWhere(), path: '/devices', headers, timeout: 1500 }, (up) => {
             let s = '';
             up.on('data', (c) => { s += c; });
             up.on('end', () => {
                 try {
-                    const list = (JSON.parse(s).list || []).filter((d) => d && UDID_OK.test(d.udid || ''));
+                    if (up.statusCode !== 200) throw new Error(String(up.statusCode));
+                    const body = JSON.parse(s);
+                    const st = body.status;
+                    iosStatus = st && typeof st.message === 'string' ? { message: st.message.slice(0, 300) } : null;
+                    const list = (body.list || []).filter((d) => d && UDID_OK.test(d.udid || ''));
                     resolve(list.map((d) => ({
                         udid: d.udid,
                         platform: 'ios',
@@ -201,12 +250,13 @@ function listIosDevices() {
                         },
                     })));
                 } catch {
+                    iosStatus = null;
                     resolve([]);
                 }
             });
         });
         r.on('timeout', () => r.destroy());
-        r.on('error', () => resolve([]));
+        r.on('error', () => { iosStatus = null; resolve([]); });
     });
 }
 
@@ -282,7 +332,7 @@ async function serveDeviceList(req, res) {
     };
     if (!(await isSignedIn(req))) return json(401, { error: 'unauthorized' });
     const [android, ios] = await Promise.all([listDevices(), listIosDevices()]);
-    json(200, { list: [...android.map((d) => ({ platform: 'android', ...d })), ...ios] });
+    json(200, { list: [...android.map((d) => ({ platform: 'android', ...d })), ...ios], iosStatus });
 }
 
 const server = http.createServer((req, res) => {
@@ -351,7 +401,8 @@ const server = http.createServer((req, res) => {
 // - Origin må være denne siden selv (vern mot at en fremmed nettside åpner forbindelsen med dine cookies).
 // - Krever innlogging FØR oppgraderingen, og sjekker økten på nytt hvert IOS_RECHECK_MS og ved utlogging,
 //   så åpne iPhone-forbindelser lukkes når økten er borte (som Android-strømmene i appen).
-// - Broen nås via Unix-socket (IOS_SOCK, mappe 0700), aldri via en nettverksport. Cookies sendes ikke videre.
+// - Broen nås via Unix-socket (IOS_SOCK, mappe 0700) på macOS, via 127.0.0.1 + nøkkel (X-Bridge-Token) på Windows.
+//   Cookies og nettleserens egne hoder sendes ikke videre; nøkkelen legges på her.
 const IOS_RECHECK_MS = 20_000;
 const iosLive = new Set(); // { req, end }
 
@@ -404,6 +455,7 @@ async function handleIosUpgrade(req, socket, head, kind) {
             ? /^(upgrade|connection|sec-websocket-(key|version|protocol))$/i
             : /^(upgrade|connection|sec-websocket-(key|version|extensions|protocol))$/i;
         let raw = `GET /${kind}?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: localhost\r\n`;
+        if (IOS_TOKEN) raw += `X-Bridge-Token: ${IOS_TOKEN}\r\n`;
         for (let i = 0; i < req.rawHeaders.length; i += 2) if (keep.test(req.rawHeaders[i])) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
         up.write(`${raw}\r\n`);
         if (head && head.length) up.write(head);

@@ -213,6 +213,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | `proxy/access-log-proxy.mjs` | loopback proxy: access log, alerts, endpoint blocklist, serves the panel and its device list |
 | `scripts/patch-bind.mjs`, `scripts/patch-scroll.mjs`, `scripts/patch-latency.mjs` | patches applied to ws-scrcpy-web at build time (loopback bind; speed-proportional scrolling; draw newest frame + no Nagle toward scrcpy) |
 | `scripts/test-instance.sh` | disposable local dev instance |
+| `tests/` | transport tests without hardware: `node --test tests/` (proxy ↔ bridge token) and `ios/.venv/bin/python -m unittest discover -s tests` (bridge token mode, HID worker) |
 | `policy/tailscale-policy.hujson` | Tailscale access rules template |
 | `docs/screenshots/` | README screenshots (demo mode) |
 | `README.no.md` | Norwegian documentation |

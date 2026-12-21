@@ -5,7 +5,8 @@ Run:  ios/.venv/bin/python ios/bridge.py --uds run/ios/bridge.sock              
       ios/.venv/bin/python ios/bridge.py --mock [--port 8010]                               (development)
 
 - Transport: a Unix socket in a 0700 folder on macOS. On Windows (uvicorn can't serve AF_UNIX there) TCP on
-  127.0.0.1 only, and every request must carry `X-Bridge-Token` equal to the token file's contents.
+  127.0.0.1 only, and every request must carry a fresh single-use `X-Bridge-Auth` signed with the token file's
+  contents (HMAC-SHA256 over time, nonce, method and path; see PROTOCOL.md). The token itself never goes on the wire.
 
 - Discovery: usbmux + lockdown every 2 s (name, model, iOS version, screen size, pairing, Developer Mode,
   DDI). States and Norwegian messages per PROTOCOL.md. The DDI is mounted automatically; Developer Mode is
@@ -17,6 +18,8 @@ Run:  ios/.venv/bin/python ios/bridge.py --uds run/ios/bridge.sock              
 """
 import argparse
 import asyncio
+import collections
+import hashlib
 import hmac
 import logging
 import os
@@ -43,8 +46,11 @@ PROBE_TIMEOUT = 15.0
 GONE_GRACE = 15.0       # keep listing a phone this long after it vanished (USB resets take ~1-3 s)
 WINDOWS = sys.platform == "win32"
 HOST_NAME = "PC-en" if WINDOWS else "Mac-en"
-TOKEN_HEADER = "x-bridge-token"
+AUTH_HEADER = "x-bridge-auth"
 TOKEN_MIN_LEN = 32
+AUTH_WINDOW_MS = 5000      # |now - timestamp| allowed for X-Bridge-Auth
+NONCE_KEEP_MS = 2 * AUTH_WINDOW_MS + 1000   # a nonce is remembered at least as long as its timestamp is acceptable
+NONCE_MAX = 20000          # seen-nonce memory cap; when full (and nothing old enough to drop) new requests are refused
 
 MSG = {
     "starting": "Kobler til iPhonen …",
@@ -400,19 +406,77 @@ def make_app(mock: bool) -> FastAPI:
     return app
 
 
+def sign(token: str, method: str, target: str, ts_ms: int | None = None, nonce: str | None = None) -> str:
+    """X-Bridge-Auth value: "<unix_ms>.<nonce 16 hex>.<hex HMAC-SHA256(token, "<unix_ms>|<nonce>|<METHOD>|<path?query>")>".
+    Used by the tests; the proxy (Node) and status.ps1 compute the same thing."""
+    ts_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+    nonce = os.urandom(8).hex() if nonce is None else nonce
+    mac = hmac.new(token.encode(), f"{ts_ms}|{nonce}|{method.upper()}|{target}".encode(), hashlib.sha256).hexdigest()
+    return f"{ts_ms}.{nonce}.{mac}"
+
+
+class Authenticator:
+    """Checks X-Bridge-Auth: fresh (within AUTH_WINDOW_MS), signed with the token for exactly this method and
+    path+query, and its nonce not seen before. A captured header is useless for another request, after 5 s, or twice."""
+
+    def __init__(self, token: str, clock=time.time):
+        self.key = token.encode()
+        self.clock = clock
+        self.seen: collections.OrderedDict[str, int] = collections.OrderedDict()  # nonce -> time first seen (ms)
+
+    def _prune(self, now_ms: int) -> None:
+        while self.seen:
+            nonce, t = next(iter(self.seen.items()))
+            if now_ms - t <= NONCE_KEEP_MS:
+                break
+            self.seen.popitem(last=False)
+
+    def check(self, value: str, method: str, target: str) -> str | None:
+        """None if accepted, else a short reason for the log."""
+        parts = value.split(".")
+        if len(parts) != 3:
+            return "no" if not value else "malformed"
+        ts, nonce, mac = parts
+        if not (ts.isdigit() and len(ts) <= 16 and len(nonce) == 16 and len(mac) == 64
+                and all(c in "0123456789abcdef" for c in nonce + mac)):
+            return "malformed"
+        now_ms = int(self.clock() * 1000)
+        if abs(now_ms - int(ts)) > AUTH_WINDOW_MS:
+            return "stale"
+        want = hmac.new(self.key, f"{ts}|{nonce}|{method.upper()}|{target}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(want.encode(), mac.encode()):
+            return "wrong"
+        self._prune(now_ms)
+        if nonce in self.seen:
+            return "replayed"
+        if len(self.seen) >= NONCE_MAX:
+            return "too many"
+        self.seen[nonce] = now_ms
+        return None
+
+
 class LocalOnly:
     """ASGI guard: the bridge is only for the proxy. Browsers always send Origin on WebSockets (and on
     cross-site fetches); the proxy never forwards it. A Host other than loopback means DNS rebinding.
     Either way: refuse, before any route runs.
 
-    With a token (TCP mode, Windows): every request and WebSocket upgrade must also carry X-Bridge-Token
-    equal to it (constant-time compare), else 401 / close 4401. A TCP port on 127.0.0.1 is reachable by
-    every local user and program; the token (in a file only the owner can read) is what keeps them out."""
+    With a token (TCP mode, Windows): every request and WebSocket upgrade must also carry a valid single-use
+    X-Bridge-Auth (see Authenticator), else 401 / close 4401. A TCP port on 127.0.0.1 is reachable by every
+    local user and program; the token (in a file only the owner can read) is what keeps them out, and it never
+    travels itself, so whoever answers on the port in the bridge's place learns nothing reusable."""
     ALLOWED_HOSTS = {"127.0.0.1", "localhost", "ios-bridge"}
 
     def __init__(self, app, token: str | None = None):
         self.app = app
-        self.token = token.encode() if token else None
+        self.auth = Authenticator(token) if token else None
+
+    @staticmethod
+    def _target(scope) -> str:
+        path = scope.get("raw_path") or scope.get("path", "").encode()
+        if isinstance(path, str):
+            path = path.encode()
+        qs = scope.get("query_string") or b""
+        return (path + (b"?" + qs if qs else b"")).decode("latin-1")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in ("http", "websocket"):
@@ -422,11 +486,11 @@ class LocalOnly:
                 log.warning("refused %s %s (host=%r origin=%r)", scope["type"], scope.get("path"),
                             headers.get("host"), headers.get("origin"))
                 return await self._refuse(scope, send, 403, 4403, b"forbidden\n")
-            if self.token is not None:
-                got = headers.get(TOKEN_HEADER, "").encode("latin-1")
-                if not hmac.compare_digest(got, self.token):
-                    log.warning("refused %s %s (%s bridge token)", scope["type"], scope.get("path"),
-                                "wrong" if got else "no")
+            if self.auth is not None:
+                method = "GET" if scope["type"] == "websocket" else scope.get("method", "")
+                why = self.auth.check(headers.get(AUTH_HEADER, "").strip(), method, self._target(scope))
+                if why:
+                    log.warning("refused %s %s (%s bridge auth)", scope["type"], scope.get("path"), why)
                     return await self._refuse(scope, send, 401, 4401, b"unauthorized\n")
         await self.app(scope, receive, send)
 
@@ -461,11 +525,66 @@ class _Server(uvicorn.Server):
         super().handle_exit(sig, frame)
 
 
+SID_SYSTEM = "S-1-5-18"
+SID_ADMINS = "S-1-5-32-544"
+
+
+def dacl_problem(owner: str, user: str, aces) -> str | None:
+    """Windows: why a token file's security descriptor is not owner-only, or None if it is. `aces` is a list of
+    (ace_type, sid) (string SIDs) or None for a NULL DACL. Only allow-ACEs count; they may name only the user,
+    SYSTEM or Administrators. Deny-ACEs are fine. Unknown ACE types are refused."""
+    if owner != user:
+        return f"eies av {owner}, ikke av deg ({user})"
+    if aces is None:
+        return "har ingen tilgangsliste (alle har tilgang)"
+    for ace_type, sid in aces:
+        if ace_type in (1, 6, 10, 14):          # ACCESS_DENIED[_OBJECT|_CALLBACK|_CALLBACK_OBJECT]
+            continue
+        if ace_type not in (0, 9):              # ACCESS_ALLOWED, ACCESS_ALLOWED_CALLBACK
+            return f"har en ukjent tilgangsregel (type {ace_type})"
+        if sid not in (user, SID_SYSTEM, SID_ADMINS):
+            return f"gir tilgang til {sid}"
+    return None
+
+
+def _windows_dacl_problem(path: str) -> str | None:
+    import win32api
+    import win32security
+    sd = win32security.GetFileSecurity(
+        path, win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION)
+    tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+    user = win32security.ConvertSidToStringSid(win32security.GetTokenInformation(tok, win32security.TokenUser)[0])
+    owner = win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner())
+    dacl = sd.GetSecurityDescriptorDacl()
+    aces = None
+    if dacl is not None:
+        aces = []
+        for i in range(dacl.GetAceCount()):
+            ace = dacl.GetAce(i)
+            ace_type = ace[0][0]
+            sid = ace[-1]
+            try:
+                sid = win32security.ConvertSidToStringSid(sid)
+            except Exception:
+                sid = "?"
+            aces.append((ace_type, sid))
+    return dacl_problem(owner, user, aces)
+
+
 def read_token(path: str) -> str:
-    """The shared secret the proxy must send as X-Bridge-Token. Refuses a missing, short or (POSIX)
-    group/world-readable file. On Windows the start script gives the file an owner-only ACL."""
+    """The shared secret X-Bridge-Auth is signed with. Refuses a missing or short file, and one others can read:
+    POSIX: not owned by us or group/world bits set. Windows: not owned by us, or an allow-ACE for anyone but us,
+    SYSTEM or Administrators (checked with pywin32)."""
     try:
-        if not WINDOWS:
+        if WINDOWS:
+            try:
+                why = _windows_dacl_problem(path)
+            except ImportError:
+                raise SystemExit("iOS-broen: pywin32 mangler, kan ikke sjekke tilgangen til nøkkelfilen. "
+                                 "Kjør setup.cmd på nytt.") from None
+            if why:
+                raise SystemExit(f"iOS-broen: nøkkelfilen {path} {why}. Kjør stop.cmd og start.cmd på nytt.")
+        else:
             st = os.stat(path)
             if st.st_mode & 0o077 or st.st_uid != os.getuid():
                 raise SystemExit(f"iOS-broen: {path} må eies av deg og ha rettigheter 0600")
@@ -484,7 +603,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="TCP mode: must be 127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("IOS_PORT", "8010")),
                     help="TCP port on 127.0.0.1 (Windows, and development/mock; start.sh on macOS uses --uds)")
-    ap.add_argument("--token-file", help="TCP mode: require X-Bridge-Token equal to this file's contents")
+    ap.add_argument("--token-file", help="TCP mode: require X-Bridge-Auth signed with this file's contents")
     ap.add_argument("--uds", help="listen on this Unix socket instead of TCP (its folder must be 0700)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")

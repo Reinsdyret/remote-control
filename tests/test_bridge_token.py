@@ -1,8 +1,11 @@
-"""Bridge transport tests (no hardware, no extra packages): the bridge in TCP + token mode (Windows' transport,
-testable on macOS) and the HID worker's Windows code path (thread stdin reader, selector loop, no SIGTERM).
+"""Bridge transport tests (no hardware): the bridge in TCP + signed-auth mode (Windows' transport, testable on
+macOS: single-use X-Bridge-Auth, replay/stale/wrong-path refused) and the HID worker's Windows code path
+(thread stdin reader, selector loop, no SIGTERM).
 
 Run:  ios/.venv/bin/python -m unittest discover -s tests -v
 """
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -57,6 +60,14 @@ def ws_upgrade(port: int, path: str, headers: dict) -> int:
     return int(data.split(b" ", 2)[1])
 
 
+def sign(token: str, method: str, target: str, ts_ms=None, nonce=None) -> str:
+    """X-Bridge-Auth, computed independently of bridge.py (same formula as the proxy and status.ps1)."""
+    ts_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+    nonce = secrets.token_hex(8) if nonce is None else nonce
+    mac = hmac.new(token.encode(), f"{ts_ms}|{nonce}|{method}|{target}".encode(), hashlib.sha256).hexdigest()
+    return f"{ts_ms}.{nonce}.{mac}"
+
+
 class TokenBridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -87,48 +98,134 @@ class TokenBridge(unittest.TestCase):
             cls.proc.kill()
         cls.tmp.cleanup()
 
-    def get(self, headers: dict, host="localhost") -> tuple[int, bytes]:
+    def auth(self, target="/devices", method="GET", **kw) -> dict:
+        return {"X-Bridge-Auth": sign(self.token, method, target, **kw)}
+
+    def get(self, headers: dict, host="localhost", path="/devices") -> tuple[int, bytes]:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        c.request("GET", "/devices", headers={"Host": host, **headers})
+        c.request("GET", path, headers={"Host": host, **headers})
         r = c.getresponse()
         body = r.read()
         c.close()
         return r.status, body
 
-    def test_http_missing_token(self):
+    def test_http_missing_auth(self):
         self.assertEqual(self.get({})[0], 401)
 
-    def test_http_wrong_token(self):
-        self.assertEqual(self.get({"X-Bridge-Token": "0" * 64})[0], 401)
-        self.assertEqual(self.get({"X-Bridge-Token": self.token[:-1]})[0], 401)
-        self.assertEqual(self.get({"X-Bridge-Token": self.token + "0"})[0], 401)
+    def test_http_raw_token_refused(self):
+        self.assertEqual(self.get({"X-Bridge-Token": self.token})[0], 401)
+        self.assertEqual(self.get({"X-Bridge-Auth": self.token})[0], 401)
 
-    def test_http_right_token(self):
-        status, body = self.get({"X-Bridge-Token": self.token})
+    def test_http_wrong_key(self):
+        self.assertEqual(self.get({"X-Bridge-Auth": sign("0" * 64, "GET", "/devices")})[0], 401)
+        good = sign(self.token, "GET", "/devices")
+        self.assertEqual(self.get({"X-Bridge-Auth": good[:-1] + ("0" if good[-1] != "0" else "1")})[0], 401)
+        self.assertEqual(self.get({"X-Bridge-Auth": good + "0"})[0], 401)
+
+    def test_http_right_auth(self):
+        status, body = self.get(self.auth())
         self.assertEqual(status, 200)
         j = json.loads(body)
         self.assertEqual(len(j["list"]), 2)
         self.assertIn("status", j)
         self.assertNotIn(self.token.encode(), body)
 
-    def test_http_origin_refused_even_with_token(self):
-        self.assertEqual(self.get({"X-Bridge-Token": self.token, "Origin": "https://evil.example"})[0], 403)
+    def test_http_replay_refused(self):
+        h = self.auth()
+        self.assertEqual(self.get(h)[0], 200)
+        self.assertEqual(self.get(h)[0], 401)
+        self.assertEqual(self.get(self.auth())[0], 200)
+
+    def test_http_stale_refused(self):
+        now = int(time.time() * 1000)
+        self.assertEqual(self.get(self.auth(ts_ms=now - 6000))[0], 401)
+        self.assertEqual(self.get(self.auth(ts_ms=now + 6000))[0], 401)
+        self.assertEqual(self.get(self.auth(ts_ms=now - 3000))[0], 200)
+
+    def test_http_wrong_path_or_method_refused(self):
+        self.assertEqual(self.get(self.auth("/devices?x=1"))[0], 401)
+        self.assertEqual(self.get(self.auth("/devices"), path="/devices?x=1")[0], 401)
+        self.assertEqual(self.get(self.auth(method="POST"))[0], 401)
+        self.assertEqual(self.get(self.auth("/devices?x=1"), path="/devices?x=1")[0], 200)
+
+    def test_http_origin_refused_even_with_auth(self):
+        self.assertEqual(self.get({**self.auth(), "Origin": "https://evil.example"})[0], 403)
 
     def test_http_foreign_host_refused(self):
-        self.assertEqual(self.get({"X-Bridge-Token": self.token}, host="evil.example")[0], 403)
+        self.assertEqual(self.get(self.auth(), host="evil.example")[0], 403)
 
-    def test_ws_missing_and_wrong_token(self):
+    def test_ws_missing_and_wrong_auth(self):
         for path in (f"/control?udid={UDID}", f"/video?udid={UDID}"):
             self.assertEqual(ws_upgrade(self.port, path, {}), 401, path)
-            self.assertEqual(ws_upgrade(self.port, path, {"X-Bridge-Token": "nope"}), 401, path)
+            self.assertEqual(ws_upgrade(self.port, path, {"X-Bridge-Auth": "nope"}), 401, path)
+            self.assertEqual(ws_upgrade(self.port, path, {"X-Bridge-Token": self.token}), 401, path)
 
     def test_ws_origin_refused(self):
-        st = ws_upgrade(self.port, f"/control?udid={UDID}", {"X-Bridge-Token": self.token, "Origin": "http://localhost"})
+        path = f"/control?udid={UDID}"
+        st = ws_upgrade(self.port, path, {**self.auth(path), "Origin": "http://localhost"})
         self.assertEqual(st, 403)
 
-    def test_ws_right_token(self):
+    def test_ws_right_auth(self):
         for path in (f"/control?udid={UDID}", f"/video?udid={UDID}"):
-            self.assertEqual(ws_upgrade(self.port, path, {"X-Bridge-Token": self.token}), 101, path)
+            self.assertEqual(ws_upgrade(self.port, path, self.auth(path)), 101, path)
+
+    def test_ws_replay_stale_wrong_path(self):
+        ctl, vid = f"/control?udid={UDID}", f"/video?udid={UDID}"
+        h = self.auth(ctl)
+        self.assertEqual(ws_upgrade(self.port, ctl, h), 101)
+        self.assertEqual(ws_upgrade(self.port, ctl, h), 401, "replay")
+        self.assertEqual(ws_upgrade(self.port, vid, self.auth(ctl)), 401, "signed for another path")
+        self.assertEqual(ws_upgrade(self.port, ctl, self.auth(ctl, ts_ms=int(time.time() * 1000) - 6000)), 401, "stale")
+
+
+class AuthUnit(unittest.TestCase):
+    """bridge.Authenticator and bridge.dacl_problem in-process (needs the venv's packages)."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, IOS)
+        import bridge
+        cls.bridge = bridge
+
+    def test_nonce_memory_is_pruned_and_bounded(self):
+        b = self.bridge
+        now = [1_000_000.0]
+        a = b.Authenticator("k" * 64, clock=lambda: now[0])
+        tok = "k" * 64
+        for _ in range(50):
+            self.assertIsNone(a.check(sign(tok, "GET", "/devices", ts_ms=int(now[0] * 1000)), "GET", "/devices"))
+        self.assertEqual(len(a.seen), 50)
+        now[0] += (b.NONCE_KEEP_MS + 1) / 1000
+        self.assertIsNone(a.check(sign(tok, "GET", "/devices", ts_ms=int(now[0] * 1000)), "GET", "/devices"))
+        self.assertEqual(len(a.seen), 1)
+        old_max, b.NONCE_MAX = b.NONCE_MAX, 3
+        try:
+            for _ in range(2):
+                self.assertIsNone(a.check(sign(tok, "GET", "/d", ts_ms=int(now[0] * 1000)), "GET", "/d"))
+            self.assertEqual(a.check(sign(tok, "GET", "/d", ts_ms=int(now[0] * 1000)), "GET", "/d"), "too many")
+        finally:
+            b.NONCE_MAX = old_max
+
+    def test_replay_after_window_still_refused(self):
+        b = self.bridge
+        now = [2_000_000.0]
+        tok = "t" * 64
+        a = b.Authenticator(tok, clock=lambda: now[0])
+        v = sign(tok, "GET", "/devices", ts_ms=int(now[0] * 1000) + 4900)   # from the "future", edge of the window
+        self.assertIsNone(a.check(v, "GET", "/devices"))
+        now[0] += 9.5                                                        # still inside the window from its ts
+        self.assertEqual(a.check(v, "GET", "/devices"), "replayed")
+
+    def test_dacl_problem(self):
+        d = self.bridge.dacl_problem
+        me, other = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"
+        self.assertIsNone(d(me, me, [(0, me)]))
+        self.assertIsNone(d(me, me, [(0, me), (0, "S-1-5-18"), (0, "S-1-5-32-544"), (1, "S-1-1-0")]))
+        self.assertIn("eies av", d(other, me, [(0, me)]))
+        self.assertIn("ingen tilgangsliste", d(me, me, None))
+        self.assertIn(other, d(me, me, [(0, me), (0, other)]))
+        self.assertIn("S-1-5-11", d(me, me, [(0, "S-1-5-11")]))     # Authenticated Users
+        self.assertIn("ukjent", d(me, me, [(5, me)]))
 
 
 class StartupRefusals(unittest.TestCase):

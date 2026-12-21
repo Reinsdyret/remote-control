@@ -9,6 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 
 const APP_PORT = Number(process.env.APP_PORT || 8000);
@@ -195,8 +196,10 @@ async function listDevices() {
 
 // ---- iPhones: enhetsliste fra iOS-broen (ios/bridge.py) ----
 // macOS: broen lytter på Unix-socketen IOS_SOCK (start.sh, mappe 0700).
-// Windows: på 127.0.0.1:IOS_PORT, og krever nøkkelen i IOS_TOKEN_FILE (X-Bridge-Token) på hver forespørsel.
-// Nøkkelen leses én gang her, sendes bare til broen og aldri til nettleseren.
+// Windows: på 127.0.0.1:IOS_PORT, og hver forespørsel må ha et engangs X-Bridge-Auth signert med nøkkelen i
+// IOS_TOKEN_FILE (HMAC-SHA256 over tid, nonce, metode og sti, se ios/PROTOCOL.md). Nøkkelen leses én gang her
+// og sendes aldri, verken til broen eller nettleseren: den som eventuelt svarer på porten i broens sted, får bare
+// en signatur som gjelder én gang, for én sti, i 5 sekunder.
 // Uten noen av delene: 127.0.0.1:IOS_PORT uten nøkkel (bare for `bridge.py --mock` under utvikling).
 // Broen nede = ingen iPhoner i lista; Android virker som før.
 const IOS_SOCK = process.env.IOS_SOCK || '';
@@ -213,6 +216,13 @@ const IOS_TOKEN = (() => {
     }
     return '';
 })();
+function bridgeAuth(method, target) {
+    const ts = String(Date.now());
+    const nonce = crypto.randomBytes(8).toString('hex');
+    const mac = crypto.createHmac('sha256', IOS_TOKEN).update(`${ts}|${nonce}|${method}|${target}`).digest('hex');
+    return `${ts}.${nonce}.${mac}`;
+}
+const BRIDGE_MAX_BODY = 1024 * 1024; // større svar fra broen = feil (vern mot en falsk/løpsk bro)
 const IOS_STATES = new Set(['device', 'unpaired', 'locked', 'no-devmode', 'no-ddi', 'starting', 'error']);
 let iosStatus = null; // { message } når broen svarer men ikke ser noen iPhoner (f.eks. Apple-tjenesten mangler på Windows)
 
@@ -223,12 +233,28 @@ function iosWhere() {
 function listIosDevices() {
     return new Promise((resolve) => {
         const headers = { host: 'localhost' };
-        if (IOS_TOKEN) headers['x-bridge-token'] = IOS_TOKEN;
+        if (IOS_TOKEN) headers['x-bridge-auth'] = bridgeAuth('GET', '/devices');
         const r = http.get({ ...iosWhere(), path: '/devices', headers, timeout: 1500 }, (up) => {
             let s = '';
-            up.on('data', (c) => { s += c; });
+            let size = 0;
+            let tooBig = false;
+            up.on('data', (c) => {
+                size += c.length;
+                if (tooBig) return;
+                if (size > BRIDGE_MAX_BODY) {
+                    console.error('access-log-proxy: svaret fra iOS-broen er over 1 MB; avbryter');
+                    tooBig = true;
+                    iosStatus = null;
+                    resolve([]);
+                    r.destroy();
+                    return;
+                }
+                s += c;
+            });
+            up.on('error', () => {});
             up.on('end', () => {
                 try {
+                    if (tooBig) throw new Error('too big');
                     if (up.statusCode !== 200) throw new Error(String(up.statusCode));
                     const body = JSON.parse(s);
                     const st = body.status;
@@ -401,8 +427,8 @@ const server = http.createServer((req, res) => {
 // - Origin må være denne siden selv (vern mot at en fremmed nettside åpner forbindelsen med dine cookies).
 // - Krever innlogging FØR oppgraderingen, og sjekker økten på nytt hvert IOS_RECHECK_MS og ved utlogging,
 //   så åpne iPhone-forbindelser lukkes når økten er borte (som Android-strømmene i appen).
-// - Broen nås via Unix-socket (IOS_SOCK, mappe 0700) på macOS, via 127.0.0.1 + nøkkel (X-Bridge-Token) på Windows.
-//   Cookies og nettleserens egne hoder sendes ikke videre; nøkkelen legges på her.
+// - Broen nås via Unix-socket (IOS_SOCK, mappe 0700) på macOS, via 127.0.0.1 + engangssignatur (X-Bridge-Auth) på
+//   Windows. Cookies og nettleserens egne hoder sendes ikke videre; signaturen legges på her.
 const IOS_RECHECK_MS = 20_000;
 const iosLive = new Set(); // { req, end }
 
@@ -454,8 +480,9 @@ async function handleIosUpgrade(req, socket, head, kind) {
         const keep = kind === 'video'
             ? /^(upgrade|connection|sec-websocket-(key|version|protocol))$/i
             : /^(upgrade|connection|sec-websocket-(key|version|extensions|protocol))$/i;
-        let raw = `GET /${kind}?udid=${encodeURIComponent(udid)} HTTP/1.1\r\nHost: localhost\r\n`;
-        if (IOS_TOKEN) raw += `X-Bridge-Token: ${IOS_TOKEN}\r\n`;
+        const target = `/${kind}?udid=${encodeURIComponent(udid)}`;
+        let raw = `GET ${target} HTTP/1.1\r\nHost: localhost\r\n`;
+        if (IOS_TOKEN) raw += `X-Bridge-Auth: ${bridgeAuth('GET', target)}\r\n`;
         for (let i = 0; i < req.rawHeaders.length; i += 2) if (keep.test(req.rawHeaders[i])) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
         up.write(`${raw}\r\n`);
         if (head && head.length) up.write(head);

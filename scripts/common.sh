@@ -11,6 +11,10 @@ IOS_ENABLED="${IOS_ENABLED:-1}"
 set +a
 
 APP_DIR="$DIR/app/ws-scrcpy-web"
+# Festet ws-scrcpy-web: taggen i config.env må være denne, og klonen må stå på akkurat denne commiten
+# (en tag kan flyttes oppstrøms; commit-hashen kan ikke). Oppdater begge bevisst, også i scripts/common.ps1.
+WSW_PINNED_VERSION="v0.5.13"
+WSW_PINNED_COMMIT="e5eb76e10194aa6396a6b250169e3bad283a9abc"
 export DATA_ROOT="$DIR/data"
 export DEPS_PATH="$DIR/data/dependencies"
 TS_STATE="$DIR/state/tailscale"

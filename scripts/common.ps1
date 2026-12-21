@@ -100,6 +100,18 @@ $Adb = Join-Path $DepsPath 'adb\adb.exe'           # samme adb som appen bruker
 $UvExe = Join-Path $Tools 'uv\uv.exe'
 
 # Festede nedlastinger (sjekkes med kontrollsum før bruk). Oppdater bevisst.
+# Node: SHA-256 fra https://nodejs.org/dist/v24.23.0/SHASUMS256.txt, lagt inn her (ikke hentet ved oppsett).
+$NODE_PINNED = @{
+    Version = '24.23.0'
+    Sha256  = @{
+        x64   = '7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772'
+        arm64 = 'aae1d7736df4a9ba8d29aa4e15690b067f3444d19c1988ffddc9edfa7e9fc348'
+    }
+}
+# ws-scrcpy-web: taggen i config.env må være denne, og klonen må stå på akkurat denne commiten
+# (en tag kan flyttes oppstrøms; commit-hashen kan ikke). Samme verdier som i scripts/common.sh.
+$WSW_PINNED_VERSION = 'v0.5.13'
+$WSW_PINNED_COMMIT = 'e5eb76e10194aa6396a6b250169e3bad283a9abc'
 # platform-tools: Google publiserer SHA-1 (repository2-1.xml); SHA-256 er regnet ut fra samme fil.
 $PLATFORM_TOOLS = @{
     Version = '37.0.4'

@@ -93,16 +93,15 @@ if ($Ts) {
 }
 
 Write-Host "== 2/7 Node $NODE_VERSION (tools\, din egen Node endres ikke) =="
+if ($NODE_VERSION -ne $NODE_PINNED.Version) {
+    throw ("NODE_VERSION=$NODE_VERSION i config.env, men setup.ps1 har bare festet kontrollsum for Node $($NODE_PINNED.Version). " +
+        "Bruk $($NODE_PINNED.Version), eller legg inn SHA-256 for den nye versjonen i scripts\common.ps1 (`$NODE_PINNED).")
+}
 if (-not (Test-Path -LiteralPath $NodeExe)) {
     $name = "node-v$NODE_VERSION-win-$NodeArch.zip"
     $base = "https://nodejs.org/dist/v$NODE_VERSION"
-    $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$base/SHASUMS256.txt").Content
-    if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
-    $line = @($sums -split "`n" | Where-Object { $_ -match ("^([0-9a-f]{64})\s+" + [regex]::Escape($name) + '\s*$') })
-    if ($line.Count -ne 1) { throw "fant ikke $name i $base/SHASUMS256.txt" }
-    $null = $line[0] -match '^([0-9a-f]{64})'
     $zip = Join-Path $dl $name
-    Save-VerifiedDownload -Url "$base/$name" -OutFile $zip -Sha256 $Matches[1]
+    Save-VerifiedDownload -Url "$base/$name" -OutFile $zip -Sha256 $NODE_PINNED.Sha256[$NodeArch]
     Expand-ZipTo -Zip $zip -Dest $NodeDir
     Remove-Item -LiteralPath $zip -Force
 }
@@ -110,11 +109,15 @@ Write-Host "Node: $NodeExe"
 Set-Installed -Key 'node' -Value ([pscustomobject]@{ by = 'zip'; version = $NODE_VERSION; path = "tools\node-v$NODE_VERSION-win-$NodeArch" })
 
 Write-Host "== 3/7 ws-scrcpy-web $WSW_VERSION =="
+if ($WSW_VERSION -ne $WSW_PINNED_VERSION) {
+    throw ("WSW_VERSION=$WSW_VERSION i config.env, men skriptene har festet $WSW_PINNED_VERSION (commit $WSW_PINNED_COMMIT). " +
+        'Bruk den, eller oppdater $WSW_PINNED_VERSION/$WSW_PINNED_COMMIT i scripts\common.ps1 og scripts/common.sh.')
+}
 if (Test-Path -LiteralPath (Join-Path $AppDir '.git')) {
-    $have = (Get-NativeOutput -Exe $Git -ArgList @('-C', $AppDir, 'describe', '--tags', '--exact-match')).Trim()
+    $have = (Get-NativeOutput -Exe $Git -ArgList @('-C', $AppDir, 'rev-parse', 'HEAD')).Trim()
     if ($script:NativeExit -ne 0 -or -not $have) { $have = 'ukjent' }
-    if ($have -ne $WSW_VERSION) {
-        Write-Host "Har $have, vil ha $WSW_VERSION – henter på nytt"
+    if ($have -ne $WSW_PINNED_COMMIT) {
+        Write-Host "Har commit $have, vil ha $WSW_PINNED_COMMIT ($WSW_VERSION) – henter på nytt"
         Remove-Item -LiteralPath $AppDir -Recurse -Force
     }
 }
@@ -123,6 +126,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $AppDir '.git'))) {
     $code = Invoke-Native -Exe $Git -ArgList @('-c', 'core.autocrlf=false', 'clone', '--quiet', '--depth', '1', '--branch', $WSW_VERSION,
         'https://github.com/bilbospocketses/ws-scrcpy-web', $AppDir)
     if ($code -ne 0) { throw 'git clone feilet' }
+    $got = (Get-NativeOutput -Exe $Git -ArgList @('-C', $AppDir, 'rev-parse', 'HEAD')).Trim()
+    if ($got -ne $WSW_PINNED_COMMIT) {
+        Remove-Item -LiteralPath $AppDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw ("taggen $WSW_VERSION peker på commit $got, ikke den festede $WSW_PINNED_COMMIT. " +
+            'Taggen kan ha blitt flyttet oppstrøms. Sjekk endringen før du eventuelt oppdaterer den festede commiten.')
+    }
 }
 $commit = (Get-NativeOutput -Exe $Git -ArgList @('-C', $AppDir, 'rev-parse', 'HEAD')).Trim()
 Write-Host "Commit: $commit"

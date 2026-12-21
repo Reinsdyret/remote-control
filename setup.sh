@@ -29,15 +29,27 @@ NODE_BIN="$(nvm which "$NODE_VERSION")"
 echo "Node: $NODE_BIN"
 
 echo "== 3/7 ws-scrcpy-web $WSW_VERSION =="
+if [ "$WSW_VERSION" != "$WSW_PINNED_VERSION" ]; then
+  echo "WSW_VERSION=$WSW_VERSION i config.env, men skriptene har festet $WSW_PINNED_VERSION (commit $WSW_PINNED_COMMIT)."
+  echo "Bruk $WSW_PINNED_VERSION, eller oppdater WSW_PINNED_VERSION/WSW_PINNED_COMMIT i scripts/common.sh og scripts/common.ps1."
+  exit 1
+fi
 if [ -d "$APP_DIR/.git" ]; then
-  have="$(git -C "$APP_DIR" describe --tags --exact-match 2>/dev/null || echo ukjent)"
-  if [ "$have" != "$WSW_VERSION" ]; then
-    echo "Har $have, vil ha $WSW_VERSION – henter på nytt"
+  have="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || echo ukjent)"
+  if [ "$have" != "$WSW_PINNED_COMMIT" ]; then
+    echo "Har commit $have, vil ha $WSW_PINNED_COMMIT ($WSW_VERSION) – henter på nytt"
     rm -rf "$APP_DIR"
   fi
 fi
 if [ ! -d "$APP_DIR/.git" ]; then
   git clone --quiet --depth 1 --branch "$WSW_VERSION" https://github.com/bilbospocketses/ws-scrcpy-web "$APP_DIR"
+  got="$(git -C "$APP_DIR" rev-parse HEAD)"
+  if [ "$got" != "$WSW_PINNED_COMMIT" ]; then
+    rm -rf "$APP_DIR"
+    echo "STOPPER: taggen $WSW_VERSION peker på commit $got, ikke den festede $WSW_PINNED_COMMIT."
+    echo "Taggen kan ha blitt flyttet oppstrøms. Sjekk endringen før du eventuelt oppdaterer den festede commiten."
+    exit 1
+  fi
 fi
 echo "Commit: $(git -C "$APP_DIR" rev-parse HEAD)" | tee "$DIR/logs/installed-version.txt"
 

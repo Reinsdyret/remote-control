@@ -328,6 +328,15 @@ async def _maybe_await(x):
 
 # ---- sources ----
 
+def _ioscap_understands_eq() -> bool:
+    """ioscap parses "--opt=value" since it was built from a source no older than the binary."""
+    try:
+        src = max(p.stat().st_mtime for p in (HERE / "capture").glob("*.swift"))
+        return IOSCAP.stat().st_mtime >= src
+    except (OSError, ValueError):
+        return False
+
+
 class _HelperSource:
     """Runs the capture helper (ios/bin/ioscap or ios/shotcap.py, see BACKEND) for one iPhone and yields its stdout
     records."""
@@ -350,11 +359,16 @@ class _HelperSource:
                 self.last_error = "Opptaksprogrammet mangler (ios/bin/ioscap). Kjør ./setup.sh."
                 raise FileNotFoundError(str(IOSCAP))
             exe = [str(IOSCAP)]
-        args = exe + ["--udid", self.device.udid, "--max-size", str(MAX_SIZE),
-                      "--fps", str(FPS), "--bitrate", str(BITRATE), "--stats", "60"]
+        # "--opt=value": a value from the phone (the name is set by its user) can never be taken for an option,
+        # e.g. a name starting with "-". An ioscap built before it understood "=" gets the old form (both are safe
+        # for its parser, which always takes the next argument as the value); ./setup.sh rebuilds it.
+        eq = self.backend == "screenshot" or _ioscap_understands_eq()
+        opt = (lambda k, v: [f"{k}={v}"]) if eq else (lambda k, v: [k, v])
+        args = exe + opt("--udid", self.device.udid) + opt("--max-size", str(MAX_SIZE)) + opt("--fps", str(FPS)) \
+            + opt("--bitrate", str(BITRATE)) + opt("--stats", "60")
         name = (getattr(self.device, "info", None) or {}).get("name")
         if name:
-            args += ["--name", name]
+            args += opt("--name", name)
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         log.info("%s: started %s pid %d", self.device.udid, self.backend, self.proc.pid)

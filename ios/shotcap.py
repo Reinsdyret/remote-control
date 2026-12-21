@@ -68,6 +68,16 @@ def classify(e) -> str:
 
 # ---- H.264 encoder ----
 
+MAX_SRC = 4096   # largest screenshot side accepted (iPhones are under 3000); bigger = refused before decode/reformat
+
+
+def png_size(png: bytes):
+    """(width, height) from the PNG header (IHDR), or None if it isn't a PNG."""
+    if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+
+
 def even(n: int) -> int:
     return max(2, n - n % 2)
 
@@ -108,8 +118,16 @@ class Encoder:
         self.last_key = 0.0
 
     def encode(self, png: bytes, pts: int):
-        """-> list of (key, annexb, config-or-None)."""
+        """-> list of (key, annexb, config-or-None). An oversized screenshot is skipped (status message, no frame)."""
+        size = png_size(png)
+        if size is None or size[0] > MAX_SRC or size[1] > MAX_SRC or size[0] < 1 or size[1] < 1:
+            status("error", f"Skjermbildet fra iPhonen har en ugyldig størrelse ({size[0]}x{size[1]}); hopper over."
+                   if size else "Skjermbildet fra iPhonen er ikke et gyldig PNG-bilde; hopper over.")
+            return []
         frame = self.dec.decode(self.av.Packet(png))[0]
+        if frame.width > MAX_SRC or frame.height > MAX_SRC:
+            status("error", f"Skjermbildet fra iPhonen er for stort ({frame.width}x{frame.height}); hopper over.")
+            return []
         if self.src != (frame.width, frame.height):
             self._open(frame.width, frame.height)
             log(f"screenshot {frame.width}x{frame.height} ({frame.format.name}) -> {self.size[0]}x{self.size[1]}")

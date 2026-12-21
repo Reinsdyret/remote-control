@@ -41,11 +41,20 @@ struct Options {
 func parseOptions() -> Options {
     var o = Options()
     var it = CommandLine.arguments.dropFirst().makeIterator()
+    var inline: String? = nil   // the value of "--opt=value"
     func val(_ name: String) -> String {
+        if let v = inline { inline = nil; return v }
         guard let v = it.next() else { log("mangler verdi for \(name)"); exit(64) }
         return v
     }
-    while let a = it.next() {
+    while var a = it.next() {
+        // "--opt=value" as well as "--opt value" (video.py passes user-controlled values like the name with "=",
+        // so a value starting with "-" can never be read as an option)
+        inline = nil
+        if a.hasPrefix("--"), let eq = a.firstIndex(of: "=") {
+            inline = String(a[a.index(after: eq)...])
+            a = String(a[..<eq])
+        }
         switch a {
         case "--udid": o.udid = val(a)
         case "--name": o.name = val(a)
@@ -56,7 +65,9 @@ func parseOptions() -> Options {
         case "--keyint": o.keyint = max(0.5, Double(val(a)) ?? 2)
         case "--wait": o.wait = max(1, Double(val(a)) ?? 15)
         case "--stats": o.stats = Double(val(a)) ?? 0
-        case "--list": o.list = true
+        case "--list":
+            if inline != nil { log("--list tar ingen verdi"); exit(64) }
+            o.list = true
         case "-h", "--help":
             log("usage: ioscap [--udid UDID] [--name DEVICENAME] [--device-id CMIO-UID] [--max-size PX] [--fps N] [--bitrate BPS] [--keyint S] [--wait S] [--stats S] [--list]")
             exit(0)

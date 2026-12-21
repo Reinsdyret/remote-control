@@ -26,7 +26,7 @@ Your phone/laptop (Tailscale) ──WireGuard──> this computer: tailscaled (
                               Android phones (unchanged, no Tailscale on them)
 ```
 
-> **Status:** works on macOS (Apple silicon tested). Linux and Windows are not supported yet. The panel text and script output are currently in Norwegian. English translations are welcome.
+> **Status:** works on macOS (Apple silicon tested). Windows support is new and not yet tested on real Windows hardware, see [Windows](#windows). Linux is not supported yet. The panel text and script output are currently in Norwegian. English translations are welcome.
 
 ## Requirements
 
@@ -171,6 +171,60 @@ The only thing missing is "show all controls", which is the Android app's own to
 
 **Removing it:** `./uninstall.sh` removes the iPhone parts together with everything else (to be verified). On the iPhone, turn off Developer Mode (Settings → Privacy & Security → Developer Mode) and, if you want, reset trust with Settings → General → Transfer or Reset iPhone → Reset → Reset Location & Privacy.
 
+## Windows
+
+Windows has its own scripts that do the same as the `.sh` ones: `setup.ps1`, `start.ps1`, `stop.ps1`, `status.ps1` and `uninstall.ps1`, plus `scripts\common.ps1`. They work in Windows PowerShell 5.1 (built into Windows 10/11) and PowerShell 7. Each one has a `.cmd` launcher you can double-click: `setup.cmd`, `start.cmd`, `stop.cmd`, `status.cmd`, `uninstall.cmd`. The launchers run `powershell -NoProfile -ExecutionPolicy Bypass -File <script>.ps1`. That bypass applies only to that one PowerShell process, so your machine's execution policy is not changed.
+
+**Install and first run** (as your normal user, not as administrator):
+
+1. Download or clone the repository to a folder without `"` or `%` in its path, e.g. `C:\Users\<you>\remote-control`.
+2. Double-click `setup.cmd`. It installs everything **for your user only**, into the repository's `tools\` folder:
+   - Node `NODE_VERSION`, from nodejs.org, checked against the published SHA-256
+   - Android platform-tools (adb), pinned version from dl.google.com, checked by SHA-256 and SHA-1 plus Google's Authenticode signature
+   - uv, pinned version from GitHub, checked by SHA-256
+   - Python 3.12, installed by uv with no PATH or registry changes
+
+   Only git is installed outside the folder, with `winget --scope user`, and only if it is missing. Everything setup installs is recorded in `state\installed.json`. Then setup builds ws-scrcpy-web, the same way `setup.sh` does.
+3. Run `start.cmd --local` and open http://127.0.0.1:8080. Set up a login as described in [Quick start](#quick-start-local-only).
+4. For remote access, see the Tailscale steps below, then run `start.cmd`.
+
+**iPhones on Windows** need Apple's USB driver ("Apple Mobile Device Support"). Install the free **Apple Devices** app from the Microsoft Store. iTunes from the Store also works. `setup.cmd` and `start.cmd` check for it and tell you if it is missing, but they never install it for you. Developer Mode and "Trust" on the iPhone are needed as on Mac. The Swift capture helper is Mac-only, so Windows gets the iPhone screen another way. See `ios/PROTOCOL.md`.
+
+**Tailscale on Windows works differently from Mac.** On Mac, `start.sh` runs its own `tailscaled` in userspace mode, as your user, with its state inside the repository. Tailscale for Windows ships only as an installer that sets up a system service. Its `tailscaled` is not designed to run as a normal user, and no standalone build exists. So on Windows:
+- You install **Tailscale for Windows** yourself (https://tailscale.com/download/windows) and log in from its tray icon. `setup.cmd` does not install it, because that would add a system service that autostarts.
+- `start.cmd` only checks that Tailscale is connected, then runs `tailscale serve --bg --https=443 http://127.0.0.1:8080`. That is HTTPS inside your tailnet only.
+  - It refuses to start if Funnel is on, or if HTTPS port 443 is already served by something else.
+  - It refuses to start if the machine's tailnet name differs from `TS_HOSTNAME` in `config.env`. The name goes into a public certificate log, so the Windows computer name (often your own name) must not end up there by accident. Rename the machine in the admin console, or run `tailscale set --hostname=phone-host`.
+- `stop.cmd` removes only that one serve handler (`tailscale serve --https=443 off`). It does not log out of Tailscale or touch the rest of your Tailscale setup.
+- Unlike on Mac, the `.ts.net` URL also opens on the host itself, because Tailscale for Windows is not in userspace mode.
+
+**What runs, and how it stops:**
+- `start.cmd` starts each process hidden, tracks it with a PID file in `run\` and writes logs to `logs\`. All listeners are on `127.0.0.1`. It aborts if any of the ports listens on anything else.
+- The iOS bridge listens on `127.0.0.1:IOS_PORT`. It accepts only requests that carry a random token from `run\ios\bridge.token`. That file is created at each start, readable only by your user, and deleted by `stop.cmd`.
+- The computer is kept awake while the app runs. A small PowerShell process calls `SetThreadExecutionState` for this; power settings are not changed. The process is stopped with the app.
+- `stop.cmd` stops the tracked processes and their child processes (`taskkill /T /F`), plus any process whose command line points into this repository's `app\`, `proxy\` or `ios\`.
+- No services, scheduled tasks, Run keys or startup items are created. Nothing autostarts.
+
+**Uninstall:** `uninstall.cmd` asks before each step. It removes only what `setup.cmd` added: git (if setup installed it with winget), `tools\`, `ios\.venv`, `%USERPROFILE%\.pymobiledevice3`, and `app\ data\ state\ logs\ run\`. It then checks for leftover services, scheduled tasks and Run keys, and lists the manual steps. Tailscale and Apple Devices are yours, so it leaves them installed.
+
+**What is verified and what is not** (as of this version):
+- Verified on a Mac with PowerShell 7.7:
+  - Every `.ps1` parses with the PowerShell parser.
+  - PSScriptAnalyzer reports no errors.
+  - The pure-logic parts pass tests: config parsing, token creation, cmd quoting, netstat parsing, serve-ownership checks, `installed.json`, PID-file checks, and the download hash check against the real platform-tools zip.
+- **Not yet verified on real Windows:**
+  - setup, start, stop, status and uninstall end to end
+  - Windows PowerShell 5.1 behaviour
+  - `icacls` on the token file
+  - `taskkill` trees and the hidden `cmd.exe` launch
+  - `SetThreadExecutionState`
+  - `winget --scope user` for Git
+  - the Apple Devices detection
+  - `tailscale serve` against Tailscale for Windows
+  - Android and iPhone devices on Windows
+
+  Please report what you find.
+
 ## Security notes
 
 - The app is patched to listen on `127.0.0.1` only (`scripts/patch-bind.sh`). `./setup.sh` aborts if an upstream update changes the code so the patch no longer applies.
@@ -206,6 +260,7 @@ adb (`android-platform-tools`) is left installed. Remove it with `brew uninstall
 | Path | Contents |
 |---|---|
 | `setup.sh`, `start.sh`, `stop.sh`, `status.sh`, `uninstall.sh` | the commands above |
+| `setup.ps1` … `uninstall.ps1`, `*.cmd`, `scripts/common.ps1`, `scripts/keep-awake.ps1`, `scripts/app-config.mjs` | the Windows versions (see [Windows](#windows)) |
 | `scripts/common.sh` | shared paths and helpers for the scripts |
 | `config.example.env` | settings template |
 | `panel/` | the panel UI (plain HTML/CSS/JS, no build step) |

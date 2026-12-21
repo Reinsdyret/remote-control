@@ -1,0 +1,2 @@
+# Windows: cmd.exe trenger CRLF
+*.cmd text eol=crlf

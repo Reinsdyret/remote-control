@@ -23,3 +23,6 @@ node_modules/
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Windows: Node, adb, uv og Python lastet ned av setup.ps1
+tools/

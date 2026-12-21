@@ -1,13 +1,18 @@
 """Video WebSocket for iPhones (see PROTOCOL.md). Owned by ios-stream.
 
-One capture helper (`ios/bin/ioscap`) per iPhone, shared by every viewer of that phone:
+One capture helper per iPhone, shared by every viewer of that phone. Which helper is the backend's choice
+(IOS_VIDEO_BACKEND, default "auto"):
+- "ioscap" (auto on macOS): `ios/bin/ioscap`, CoreMediaIO + VideoToolbox, native resolution at up to 60 fps.
+- "screenshot" (auto elsewhere, i.e. Windows): `ios/shotcap.py`, developer screenshots over the userspace tunnel,
+  re-encoded to H.264 with PyAV. A few fps, ~0.5 s behind; see docs/windows-ios-video.md.
+Both write the same records, so everything below is shared:
 - New viewers start at once: they get the config, the cached last keyframe, and then a fresh keyframe that we ask
   the helper for.
 - A slow viewer never makes us buffer: each viewer has a small queue. When it is full we drop that viewer's queued
   frames (latest wins) and skip until the next keyframe, which we ask for.
 - The helper stops IDLE_STOP_S after the last viewer leaves, and is restarted with backoff if it dies.
-- Starting a capture resets the iPhone's USB link a few seconds in (VERIFIED), which kills the bridge's HID tunnel, so
-  we call device.notify_usb_reset() right after starting the helper.
+- Starting an ioscap capture resets the iPhone's USB link a few seconds in (VERIFIED), which kills the bridge's HID
+  tunnel, so we call device.notify_usb_reset() right after starting it. shotcap does not reset anything.
 - In mock mode the same pipeline loops ios/fixtures/mock.h264.
 
 Helper stdout records: [u8 kind][u64 BE pts µs][u32 BE length][payload]. kind 0/1 = delta/keyframe Annex-B (the kind
@@ -20,6 +25,7 @@ import json
 import logging
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 
@@ -27,6 +33,7 @@ log = logging.getLogger("ios-video")
 
 HERE = Path(__file__).resolve().parent
 IOSCAP = HERE / "bin" / "ioscap"
+SHOTCAP = HERE / "shotcap.py"
 FIXTURE = HERE / "fixtures" / "mock.h264"
 MOCK_SIZE = (590, 1278)  # matches fixtures/make-mock.sh
 MOCK_FPS = 30
@@ -35,6 +42,9 @@ IDLE_STOP_S = float(os.environ.get("IOS_VIDEO_IDLE_STOP", "30"))
 MAX_SIZE = int(os.environ.get("IOS_VIDEO_MAX_SIZE", "1600"))     # long side; 0 = native (1170x2532 on an iPhone 14)
 BITRATE = int(os.environ.get("IOS_VIDEO_BITRATE", "4000000"))
 FPS = int(os.environ.get("IOS_VIDEO_FPS", "60"))
+BACKEND = os.environ.get("IOS_VIDEO_BACKEND", "auto").strip().lower()
+if BACKEND not in ("ioscap", "screenshot"):
+    BACKEND = "ioscap" if sys.platform == "darwin" else "screenshot"
 QUEUE_MAX = 6               # frames queued per viewer before we drop (~100 ms at 60 fps)
 GOP_MAX_BYTES = 8 << 20     # cap on the cached GOP (mock mode replays it to new viewers)
 KEY_REQUEST_MIN_S = 0.25    # rate limit for keyframe requests to the helper
@@ -260,7 +270,7 @@ class _Stream:
             started = time.monotonic()
             try:
                 await self.source.start()
-                if not self.mock:
+                if getattr(self.source, "resets_usb", False):
                     await _maybe_await(getattr(self.device, "notify_usb_reset", lambda: None)())
                 self.request_keyframe(force=True)
                 async for kind, pts, payload in self.source.records():
@@ -319,28 +329,35 @@ async def _maybe_await(x):
 # ---- sources ----
 
 class _HelperSource:
-    """Runs ios/bin/ioscap for one iPhone and yields its stdout records."""
+    """Runs the capture helper (ios/bin/ioscap or ios/shotcap.py, see BACKEND) for one iPhone and yields its stdout
+    records."""
     keyframes_on_demand = True
 
-    def __init__(self, device):
+    def __init__(self, device, backend=None):
         self.device = device
+        self.backend = backend or BACKEND
+        self.resets_usb = self.backend == "ioscap"
         self.proc = None
         self.returncode = None
         self.last_error = None
         self._stderr_task = None
 
     async def start(self):
-        if not IOSCAP.exists():
-            self.last_error = "Opptaksprogrammet mangler (ios/bin/ioscap). Kjør ./setup.sh."
-            raise FileNotFoundError(str(IOSCAP))
-        args = [str(IOSCAP), "--udid", self.device.udid, "--max-size", str(MAX_SIZE),
-                "--fps", str(FPS), "--bitrate", str(BITRATE), "--stats", "60"]
+        if self.backend == "screenshot":
+            exe = [sys.executable, "-I", str(SHOTCAP)]
+        else:
+            if not IOSCAP.exists():
+                self.last_error = "Opptaksprogrammet mangler (ios/bin/ioscap). Kjør ./setup.sh."
+                raise FileNotFoundError(str(IOSCAP))
+            exe = [str(IOSCAP)]
+        args = exe + ["--udid", self.device.udid, "--max-size", str(MAX_SIZE),
+                      "--fps", str(FPS), "--bitrate", str(BITRATE), "--stats", "60"]
         name = (getattr(self.device, "info", None) or {}).get("name")
         if name:
             args += ["--name", name]
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        log.info("%s: started ioscap pid %d", self.device.udid, self.proc.pid)
+        log.info("%s: started %s pid %d", self.device.udid, self.backend, self.proc.pid)
         self._stderr_task = asyncio.create_task(self._pump_stderr())
 
     async def _pump_stderr(self):
